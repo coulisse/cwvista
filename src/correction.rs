@@ -1,0 +1,364 @@
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{self, Write};
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    Working,
+    Ready,
+    Incomplete,
+    Invalid,
+    Error,
+}
+
+#[derive(Clone, Copy)]
+pub struct Status {
+    pub phase: Phase,
+}
+
+impl Status {
+    pub fn new() -> Self {
+        Self {
+            phase: Phase::Waiting,
+        }
+    }
+}
+
+pub struct Job {
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+    pub context_chars: usize,
+    pub commit_chars: usize,
+}
+
+pub struct Reply {
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+    pub warning: Option<ResponseWarning>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ResponseWarning {
+    Incomplete,
+    Invalid,
+}
+
+impl Job {
+    fn original_reply(&self, warning: Option<ResponseWarning>) -> Reply {
+        Reply {
+            start: self.start,
+            end: self.end,
+            text: self
+                .text
+                .chars()
+                .skip(self.context_chars)
+                .take(self.commit_chars)
+                .collect(),
+            warning,
+        }
+    }
+}
+
+pub struct Corrector {
+    agent: ureq::Agent,
+    url: String,
+    model: String,
+    prompt: String,
+    debug_log: Option<File>,
+}
+
+impl Corrector {
+    pub fn new(port: u16, model: String, prompt: String, debug_log: Option<File>) -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(3))
+                .timeout_read(Duration::from_secs(90))
+                .timeout_write(Duration::from_secs(3))
+                .build(),
+            url: format!("http://127.0.0.1:{port}"),
+            model,
+            prompt,
+            debug_log,
+        }
+    }
+
+    fn log(&mut self, heading: &str, content: &str) -> io::Result<()> {
+        if let Some(log) = &mut self.debug_log {
+            writeln!(log, "\n--- {heading} ---\n{content}")
+                .and_then(|_| log.flush())
+                .map_err(|error| io::Error::other(format!("scrittura log Ollama: {error}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_model(&mut self) -> io::Result<()> {
+        self.verify_model_inner()
+    }
+
+    fn verify_model_inner(&mut self) -> io::Result<()> {
+        let body = json!({ "model": self.model });
+        let response = match self
+            .agent
+            .post(&format!("{}/api/show", self.url))
+            .timeout(Duration::from_secs(5))
+            .send_json(body)
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let body = response.into_string().map_err(|error| {
+                    io::Error::other(format!("lettura risposta Ollama: {error}"))
+                })?;
+                let detail = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|value| value["error"].as_str().map(str::to_owned));
+                if status == 404
+                    && detail.as_deref().is_some_and(|message| {
+                        message.contains("model") && message.contains("not found")
+                    })
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "modello Ollama '{}' non installato; installalo con: ollama pull {}",
+                            self.model, self.model
+                        ),
+                    ));
+                }
+                return Err(io::Error::other(format!(
+                    "verifica modello Ollama '{}' fallita (HTTP {status}): {}",
+                    self.model,
+                    detail.as_deref().unwrap_or("risposta non valida")
+                )));
+            }
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "impossibile verificare il modello Ollama '{}': {error}",
+                    self.model
+                )));
+            }
+        };
+        let value: Value = response.into_json().map_err(|error| {
+            io::Error::other(format!("risposta verifica Ollama non valida: {error}"))
+        })?;
+        if !value["details"].is_object() {
+            return Err(io::Error::other(
+                "risposta verifica Ollama senza dettagli del modello",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn correct(&mut self, job: Job) -> io::Result<Reply> {
+        self.correct_inner(job)
+    }
+
+    fn correct_inner(&mut self, job: Job) -> io::Result<Reply> {
+        if job.text.trim().is_empty() {
+            return Ok(job.original_reply(None));
+        }
+        let mut body = json!({
+            "model": self.model,
+            "system": self.prompt,
+            "prompt": job.text.trim(),
+            "stream": false,
+            "keep_alive": "10m",
+            "options": {
+                "temperature": 0, "top_p": 0.1, "repeat_penalty": 1.2,
+                "num_ctx": 512, "num_predict": 64
+            }
+        });
+        let model_name = self.model.rsplit('/').next().unwrap_or(&self.model);
+        if model_name.split(':').next() == Some("qwen3") {
+            body["think"] = json!(false);
+        }
+        self.log("Input", job.text.trim())?;
+        let response = match self
+            .agent
+            .post(&format!("{}/api/generate", self.url))
+            .send_json(body)
+        {
+            Ok(response) => response,
+            Err(error) => return Err(io::Error::other(format!("Ollama: {error}"))),
+        };
+        let body = response
+            .into_string()
+            .map_err(|error| io::Error::other(format!("lettura risposta Ollama: {error}")))?;
+        let value: Value = match serde_json::from_str(&body) {
+            Ok(value) => value,
+            Err(_) => return Ok(job.original_reply(Some(ResponseWarning::Invalid))),
+        };
+        if let Some(output) = value["response"].as_str() {
+            self.log("Output", output)?;
+        }
+        if value["done"].as_bool() != Some(true)
+            || value["done_reason"]
+                .as_str()
+                .is_some_and(|reason| reason != "stop")
+        {
+            return Ok(job.original_reply(Some(ResponseWarning::Incomplete)));
+        }
+        let Some(corrected) = value["response"].as_str().map(str::trim) else {
+            return Ok(job.original_reply(Some(ResponseWarning::Invalid)));
+        };
+        if repeated_output_loop(corrected)
+            || corrected.is_empty()
+            || corrected.chars().any(|character| {
+                character.is_control()
+                    || (!character.is_ascii() && !('\u{00c0}'..='\u{00ff}').contains(&character))
+            })
+            || corrected.len() > job.text.len().saturating_mul(2).max(32)
+        {
+            return Ok(job.original_reply(Some(ResponseWarning::Invalid)));
+        }
+        let leading = job.text.len() - job.text.trim_start().len();
+        let trailing = job.text.len() - job.text.trim_end().len();
+        let corrected = format!(
+            "{}{}{}",
+            " ".repeat(leading),
+            corrected.to_uppercase(),
+            " ".repeat(trailing)
+        );
+        let through_commit =
+            corrected_prefix(&job.text, &corrected, job.context_chars + job.commit_chars)?;
+        let context = if job.context_chars == 0 {
+            String::new()
+        } else {
+            corrected_prefix(&job.text, &corrected, job.context_chars)?
+        };
+        let Some(text) = through_commit.strip_prefix(&context) else {
+            return Ok(job.original_reply(Some(ResponseWarning::Invalid)));
+        };
+        Ok(Reply {
+            start: job.start,
+            end: job.end,
+            text: text.to_owned(),
+            warning: None,
+        })
+    }
+}
+
+fn repeated_output_loop(text: &str) -> bool {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() >= 3 {
+        let mut consecutive = 1;
+        for pair in tokens.windows(2) {
+            if pair[0].eq_ignore_ascii_case(pair[1]) {
+                consecutive += 1;
+                if consecutive >= 16 {
+                    return true;
+                }
+            } else {
+                consecutive = 1;
+            }
+        }
+    }
+    false
+}
+
+fn edit_distances(left: &[char], right: &[char]) -> Vec<Vec<usize>> {
+    let mut distances = vec![vec![0; right.len() + 1]; left.len() + 1];
+    for (i, row) in distances.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, value) in distances[0].iter_mut().enumerate() {
+        *value = j;
+    }
+    for i in 1..=left.len() {
+        for j in 1..=right.len() {
+            distances[i][j] = (distances[i - 1][j] + 1)
+                .min(distances[i][j - 1] + 1)
+                .min(distances[i - 1][j - 1] + usize::from(left[i - 1] != right[j - 1]));
+        }
+    }
+    distances
+}
+
+fn corrected_prefix(original: &str, corrected: &str, commit_chars: usize) -> io::Result<String> {
+    let before: Vec<char> = original.chars().collect();
+    let after: Vec<char> = corrected.chars().collect();
+    if commit_chars == before.len() {
+        return Ok(corrected.to_owned());
+    }
+    if commit_chars == 0 || commit_chars > before.len() {
+        return Err(io::Error::other("limite finestra Ollama non valido"));
+    }
+    let prefix = edit_distances(&before[..commit_chars], &after);
+    let before_tail: Vec<char> = before[commit_chars..].iter().rev().copied().collect();
+    let after_reverse: Vec<char> = after.iter().rev().copied().collect();
+    let suffix = edit_distances(&before_tail, &after_reverse);
+    let ends_at_space = before[commit_chars - 1].is_whitespace();
+    let candidates = (1..=after.len()).collect::<Vec<_>>();
+    let aligned = candidates
+        .iter()
+        .copied()
+        .filter(|&j| !ends_at_space || after[j - 1].is_whitespace())
+        .collect::<Vec<_>>();
+    let boundary = (!aligned.is_empty())
+        .then_some(aligned)
+        .unwrap_or(candidates)
+        .into_iter()
+        .min_by_key(|&j| {
+            (
+                prefix[commit_chars][j] + suffix[before_tail.len()][after.len() - j],
+                j.abs_diff(commit_chars),
+            )
+        })
+        .ok_or_else(|| {
+            io::Error::other("impossibile allineare la risposta Ollama alla finestra")
+        })?;
+    Ok(after[..boundary].iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_log_write_failure_is_reported() {
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut corrector = Corrector::new(1, "test".into(), "test".into(), Some(log));
+        let job = Job {
+            start: 0,
+            end: 1,
+            text: "E".into(),
+            context_chars: 0,
+            commit_chars: 1,
+        };
+        assert!(corrector
+            .correct(job)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("scrittura log Ollama"));
+    }
+
+    #[test]
+    fn rejects_repeated_output_loops() {
+        assert!(repeated_output_loop(
+            "C599 C599 C599 C599 C599 C599 C599 C599 C599 C599 C599 C599 C599 C599 C599 C599"
+        ));
+        assert!(!repeated_output_loop("CQ CQ DE TEST"));
+    }
+
+    #[test]
+    fn aligns_changed_lengths_and_repeated_words_at_window_boundary() {
+        assert_eq!(
+            corrected_prefix("S9A TEST S9A TEST", "S59A TEST S59A TEST", 9).unwrap(),
+            "S59A TEST "
+        );
+        assert_eq!(
+            corrected_prefix("CQ CQ DE TEST", "CQ CQ DE TEST", 6).unwrap(),
+            "CQ CQ "
+        );
+        assert_eq!(corrected_prefix("CQ TEST", "CQTEST", 3).unwrap(), "CQ");
+    }
+}

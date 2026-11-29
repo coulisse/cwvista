@@ -1,0 +1,3 @@
+/target/
+/ollama-debug.log
+*.log

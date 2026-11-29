@@ -1,0 +1,1475 @@
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
+
+use crate::callsign::Database;
+use crate::correction::{Phase, Status};
+use unicode_width::UnicodeWidthChar;
+
+const HISTORY_LIMIT: usize = 100_000;
+const BRAIN_HOLD: Duration = Duration::from_secs(2);
+const PEAK_HOLD: Duration = Duration::from_secs(2);
+const METER_WIDTH: usize = 16;
+const METER_FALL_DB_PER_SECOND: f64 = 30.0;
+const METER_FLOOR: f64 = 0.001;
+const PEAK_STYLE: &str = "\x1b[1;95;48;5;237m";
+const CALLSIGN_ROWS: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextStyle {
+    Normal,
+    Pending,
+    Changed,
+    Transmitted,
+}
+
+pub fn shared_terminal() -> bool {
+    if std::env::var("TERM").is_ok_and(|term| term == "dumb")
+        || !io::stdout().is_terminal()
+        || !io::stderr().is_terminal()
+    {
+        return false;
+    }
+    match (
+        std::fs::metadata("/proc/self/fd/1"),
+        std::fs::metadata("/proc/self/fd/2"),
+    ) {
+        (Ok(stdout), Ok(stderr)) => stdout.rdev() == stderr.rdev(),
+        _ => false,
+    }
+}
+
+pub struct Display {
+    text: VecDeque<(u64, char, TextStyle)>,
+    next_source: u64,
+    level: f64,
+    level_updated_at: Option<Instant>,
+    peak: f64,
+    peak_until: Option<Instant>,
+    wpm: u32,
+    frequency: f64,
+    ollama: Option<Status>,
+    brain_until: Option<Instant>,
+    noise_filter: bool,
+    callsigns_enabled: bool,
+    callsigns: Option<Database>,
+    callsign_marks: Vec<bool>,
+    callsign_info: String,
+    recent_callsigns: Vec<(String, String)>,
+    callsign_known: Vec<String>,
+    callsign_corrections: Vec<(String, String)>,
+    callsign_error: Option<String>,
+    last_character: Option<Instant>,
+    word_complete: bool,
+    input: Option<String>,
+    input_error: Option<String>,
+    transmitting: bool,
+}
+
+impl Display {
+    pub fn new(ollama: bool, frequency: f64) -> Self {
+        Self {
+            text: VecDeque::new(),
+            next_source: 0,
+            level: 0.0,
+            level_updated_at: None,
+            peak: 0.0,
+            peak_until: None,
+            wpm: 0,
+            frequency,
+            ollama: ollama.then(Status::new),
+            brain_until: None,
+            noise_filter: false,
+            callsigns_enabled: false,
+            callsigns: None,
+            callsign_marks: Vec::new(),
+            callsign_info: String::new(),
+            recent_callsigns: Vec::new(),
+            callsign_known: Vec::new(),
+            callsign_corrections: Vec::new(),
+            callsign_error: None,
+            last_character: None,
+            word_complete: false,
+            input: None,
+            input_error: None,
+            transmitting: false,
+        }
+    }
+
+    pub fn enable_input(&mut self) {
+        self.input = Some(String::new());
+    }
+
+    pub fn input(&mut self, input: &str, error: Option<String>) -> io::Result<()> {
+        self.input = Some(input.to_owned());
+        self.input_error = error;
+        self.draw()
+    }
+
+    pub fn transmit_start(&mut self) -> io::Result<()> {
+        self.transmitting = true;
+        if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
+            self.push_transmitted('\n');
+        }
+        self.draw()
+    }
+
+    pub fn transmitted(&mut self, character: char) -> io::Result<()> {
+        self.push_transmitted(character);
+        self.word_complete = false;
+        self.last_character = Some(Instant::now());
+        self.update_callsigns();
+        self.draw()
+    }
+
+    pub fn transmit_end(&mut self) -> io::Result<()> {
+        self.transmitting = false;
+        if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
+            self.push_transmitted('\n');
+        }
+        self.update_callsigns();
+        self.draw()
+    }
+
+    fn push_transmitted(&mut self, character: char) {
+        if self.text.len() == HISTORY_LIMIT {
+            self.text.pop_front();
+        }
+        self.text
+            .push_back((u64::MAX, character, TextStyle::Transmitted));
+    }
+
+    pub fn receive_pause(&mut self) -> io::Result<()> {
+        if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
+            if self.text.len() == HISTORY_LIMIT {
+                self.text.pop_front();
+            }
+            self.text.push_back((u64::MAX, '\n', TextStyle::Normal));
+            self.update_callsigns();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    pub fn enable_callsigns(&mut self) {
+        self.callsigns_enabled = true;
+        self.callsign_info = "Loading callsign database...".into();
+    }
+
+    pub fn callsign_database(&mut self, result: Result<Database, String>) -> io::Result<()> {
+        match result {
+            Ok(database) => {
+                self.callsigns = Some(database);
+                self.callsign_error = None;
+                self.callsign_info.clear();
+                self.update_callsigns();
+            }
+            Err(error) => self.callsign_error = Some(error),
+        }
+        self.draw()
+    }
+
+    fn update_callsigns(&mut self) {
+        if !self.callsigns_enabled {
+            return;
+        }
+        self.callsign_marks = vec![false; self.text.len()];
+        let Some(database) = &self.callsigns else {
+            return;
+        };
+        let text: Vec<_> = self.text.iter().collect();
+        let mut active = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let is_token = |c: char| c.is_ascii_alphanumeric() || c == '/';
+            if !is_token(text[start].1) {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < text.len() && is_token(text[end].1) {
+                end += 1;
+            }
+            if (end < text.len() || self.word_complete)
+                && !text[start..end]
+                    .iter()
+                    .any(|entry| entry.2 == TextStyle::Pending)
+            {
+                let token: String = text[start..end].iter().map(|entry| entry.1).collect();
+                if let Some(entity) = database.lookup(&token) {
+                    self.callsign_marks[start..end].fill(true);
+                    let longitude = entity
+                        .longitude
+                        .parse::<f64>()
+                        .map(|n| format!("{:+.2}", -n))
+                        .unwrap_or_else(|_| "?".into());
+                    let utc = entity
+                        .utc
+                        .parse::<f64>()
+                        .map(|n| format!("{:+.1}", -n))
+                        .unwrap_or_else(|_| "?".into());
+                    let info = format!(
+                        "{} · {} · {} · CQ {} · ITU {} · lat {} lon E {} · UTC{}",
+                        token,
+                        entity.country,
+                        entity.continent,
+                        entity.cq,
+                        entity.itu,
+                        entity.latitude,
+                        longitude,
+                        utc
+                    );
+                    if !active
+                        .iter()
+                        .any(|(previous, _): &(String, String)| {
+                            previous.eq_ignore_ascii_case(&token)
+                        })
+                    {
+                        active.push((token, info));
+                    }
+                }
+            }
+            start = end;
+        }
+        let mut slots = Vec::new();
+        let mut used_active = vec![false; active.len()];
+        let mut corrected = Vec::new();
+        let old_slots = std::mem::take(&mut self.recent_callsigns);
+        let known = std::mem::take(&mut self.callsign_known);
+        for (old_name, old_info) in old_slots {
+            let target = self
+                .callsign_corrections
+                .iter()
+                .find(|(old, _)| old.eq_ignore_ascii_case(&old_name))
+                .map(|(_, new)| new.clone())
+                .unwrap_or(old_name.clone());
+            if let Some(index) = active.iter().position(|(name, _)| {
+                name.eq_ignore_ascii_case(&target)
+            }) {
+                slots.push(active[index].clone());
+                used_active[index] = true;
+                if target != old_name {
+                    corrected.push((old_name, target));
+                }
+            } else if !self
+                .callsign_corrections
+                .iter()
+                .any(|(old, _)| old.eq_ignore_ascii_case(&old_name))
+            {
+                slots.push((old_name, old_info));
+            }
+        }
+        for (index, entry) in active.iter().enumerate() {
+            let is_known = known.iter().any(|name| {
+                name.eq_ignore_ascii_case(&entry.0)
+            });
+            if !used_active[index] && !is_known {
+                slots.push(entry.clone());
+            }
+        }
+        if slots.len() > CALLSIGN_ROWS {
+            slots.drain(..slots.len() - CALLSIGN_ROWS);
+        }
+        let mut known = known;
+        for (name, _) in &active {
+            if !known.iter().any(|known_name| {
+                known_name.eq_ignore_ascii_case(name)
+            }) {
+                known.push(name.clone());
+            }
+        }
+        for (old_name, new_name) in &corrected {
+            if let Some(index) = known.iter().position(|name| {
+                name.eq_ignore_ascii_case(old_name)
+            }) {
+                known[index] = new_name.clone();
+            }
+        }
+        self.callsign_corrections.retain(|(old, new)| {
+            !corrected
+                .iter()
+                .any(|(corrected_old, corrected_new)| {
+                    old.eq_ignore_ascii_case(corrected_old)
+                        && new.eq_ignore_ascii_case(corrected_new)
+                })
+        });
+        self.callsign_known = known;
+        self.recent_callsigns = slots;
+        self.callsign_info = if self.recent_callsigns.is_empty() {
+            "Waiting for callsigns...".into()
+        } else {
+            String::new()
+        };
+    }
+
+    pub fn finish_callsign(&mut self) -> io::Result<()> {
+        if self.callsigns_enabled {
+            self.word_complete = true;
+            self.update_callsigns();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    pub fn character(&mut self, character: char, wpm: u32) -> io::Result<()> {
+        if self.text.len() == HISTORY_LIMIT {
+            self.text.pop_front();
+        }
+        self.text
+            .push_back((self.next_source, character, TextStyle::Normal));
+        self.next_source += 1;
+        self.wpm = wpm;
+        self.last_character = Some(Instant::now());
+        self.word_complete = false;
+        self.update_callsigns();
+        self.draw()
+    }
+
+    pub fn replace(&mut self, start: u64, end: u64, replacement: &str) -> io::Result<()> {
+        if self.replace_text(start, end, replacement) {
+            self.update_callsigns();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    pub fn pending(&mut self, start: u64, end: u64) -> io::Result<()> {
+        if self.mark_pending(start, end) {
+            self.update_callsigns();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    pub fn uncorrected(&mut self, start: u64, end: u64) -> io::Result<()> {
+        let mut changed = false;
+        for (source, _, style) in &mut self.text {
+            if (start..end).contains(source) && *style == TextStyle::Pending {
+                *style = TextStyle::Normal;
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_callsigns();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    fn mark_pending(&mut self, start: u64, end: u64) -> bool {
+        let mut changed = false;
+        for (source, _, style) in &mut self.text {
+            if (start..end).contains(source) && *style != TextStyle::Pending {
+                *style = TextStyle::Pending;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn replace_text(&mut self, start: u64, end: u64, replacement: &str) -> bool {
+        let Some(last_source) = end.checked_sub(1).filter(|_| start < end) else {
+            return false;
+        };
+        let first = self.text.iter().position(|(source, _, _)| *source == start);
+        let last = self
+            .text
+            .iter()
+            .position(|(source, _, _)| *source == last_source);
+        if let (Some(first), Some(last)) = (first, last) {
+            if first > last {
+                return false;
+            }
+            let original: String = self.text.range(first..=last).map(|(_, c, _)| c).collect();
+            if let Some(database) = &self.callsigns {
+                let is_token = |c: char| c.is_ascii_alphanumeric() || c == '/';
+                let old_name = original
+                    .split(|c: char| !is_token(c))
+                    .find(|token| database.lookup(token).is_some())
+                    .map(str::to_owned);
+                let new_name = replacement
+                    .split(|c: char| !is_token(c))
+                    .find(|token| database.lookup(token).is_some())
+                    .map(str::to_owned);
+                if let (Some(old_name), Some(new_name)) = (old_name, new_name) {
+                    if !old_name.eq_ignore_ascii_case(&new_name) {
+                        self.callsign_corrections.retain(|(old, _)| {
+                            !old.eq_ignore_ascii_case(&old_name)
+                        });
+                        self.callsign_corrections.push((old_name, new_name));
+                    }
+                }
+            }
+            let marked = mark_changed_words(&original, replacement);
+            self.text.drain(first..=last);
+            for (offset, (character, changed)) in marked.into_iter().enumerate() {
+                let style = if changed {
+                    TextStyle::Changed
+                } else {
+                    TextStyle::Normal
+                };
+                self.text.insert(first + offset, (start, character, style));
+            }
+            while self.text.len() > HISTORY_LIMIT {
+                self.text.pop_front();
+            }
+            return true;
+        }
+        let mut changed = false;
+        for (source, _, style) in &mut self.text {
+            if (start..end).contains(source) && *style == TextStyle::Pending {
+                *style = TextStyle::Normal;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn level(&mut self, level: f64, window_peak: f64) -> io::Result<()> {
+        self.update_level(level, window_peak, Instant::now());
+        if !self.word_complete
+            && self
+                .last_character
+                .is_some_and(|last| last.elapsed() >= Duration::from_secs(2))
+        {
+            self.word_complete = true;
+            self.update_callsigns();
+        }
+        self.draw()
+    }
+
+    fn update_level(&mut self, level: f64, window_peak: f64, now: Instant) {
+        let decayed = self.level_updated_at.map_or(0.0, |previous| {
+            let elapsed = now.saturating_duration_since(previous).as_secs_f64();
+            self.level * 10.0_f64.powf(-METER_FALL_DB_PER_SECOND * elapsed / 20.0)
+        });
+        self.level = level.max(if decayed <= METER_FLOOR { 0.0 } else { decayed });
+        self.level_updated_at = Some(now);
+        if self.peak_until.is_none_or(|until| now >= until) || window_peak >= self.peak {
+            self.peak = window_peak;
+            self.peak_until = (window_peak > 0.0).then_some(now + PEAK_HOLD);
+        }
+    }
+
+    pub fn frequency(&mut self, frequency: f64) -> io::Result<()> {
+        self.frequency = frequency;
+        self.draw()
+    }
+
+    pub fn noise_filter(&mut self, enabled: bool) -> io::Result<()> {
+        self.noise_filter = enabled;
+        self.draw()
+    }
+
+    pub fn ollama_status(&mut self, status: Status) -> io::Result<()> {
+        self.update_ollama_status(status, Instant::now());
+        self.draw()
+    }
+
+    fn update_ollama_status(&mut self, status: Status, now: Instant) {
+        self.brain_until = if status.phase == Phase::Ready
+            && self
+                .ollama
+                .is_some_and(|previous| previous.phase == Phase::Working)
+        {
+            Some(now + BRAIN_HOLD)
+        } else {
+            None
+        };
+        self.ollama = Some(status);
+    }
+
+    pub fn refresh_brain(&mut self) -> io::Result<bool> {
+        if let Some(until) = self.brain_until {
+            if Instant::now() < until {
+                return Ok(true);
+            }
+            self.brain_until = None;
+            self.draw()?;
+        }
+        Ok(false)
+    }
+
+    fn brain_visible(&self, now: Instant) -> bool {
+        self.ollama
+            .is_some_and(|status| status.phase == Phase::Working)
+            || self.brain_until.is_some_and(|until| now < until)
+    }
+
+    fn draw(&self) -> io::Result<()> {
+        let (columns, rows) = terminal_size();
+        let stdout = io::stdout();
+        let mut output = stdout.lock();
+        self.render(&mut output, columns, rows)?;
+        output.flush()
+    }
+
+    fn render(&self, output: &mut impl Write, columns: usize, rows: usize) -> io::Result<()> {
+        let width = columns.saturating_sub(1).max(1);
+        let input_rows = usize::from(self.input.is_some() && rows >= 3);
+        let info_rows = if self.callsigns_enabled {
+            rows.saturating_sub(2 + input_rows).min(CALLSIGN_ROWS)
+        } else {
+            0
+        };
+        let height = rows.saturating_sub(1 + info_rows + input_rows).max(1);
+        let brain = self.brain_visible(Instant::now()) && columns >= 2;
+        let status_limit = if brain {
+            columns.saturating_sub(3)
+        } else {
+            width
+        };
+        write!(output, "\x1b[H\x1b[2J")?;
+        if columns < 60 {
+            let status = format!(
+                "{}Freq: {} Hz  NR: {}  WPM: {}  ",
+                if self.ollama.is_some_and(|s| {
+                    matches!(s.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
+                }) {
+                    "Ollama! "
+                } else {
+                    ""
+                },
+                self.frequency,
+                if self.noise_filter { "ON " } else { "OFF" },
+                self.wpm,
+            );
+            let mut status_width = 0;
+            let status: String = status
+                .chars()
+                .take_while(|character| {
+                    status_width += character.width().unwrap_or(0);
+                    status_width <= status_limit
+                })
+                .collect();
+            let used: usize = status.chars().map(|c| c.width().unwrap_or(0)).sum();
+            write!(output, "{status}")?;
+            let mut line = StatusLine::new(output, status_limit.saturating_sub(used));
+            write_meter(&mut line, self.level, self.peak)?;
+        } else {
+            let mut status = StatusLine::new(output, status_limit);
+            status.write(" CW ", "\x1b[1;36m")?;
+            if self.ollama.is_some_and(|s| {
+                matches!(s.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
+            }) {
+                status.write("│ Ollama! ", "\x1b[1;91m")?;
+            }
+            status.write("│ ", "\x1b[2m")?;
+            status.write("Freq ", "\x1b[2m")?;
+            status.write(&format!("{} Hz", self.frequency), "\x1b[1m")?;
+            status.write(" │ NR ", "\x1b[2m")?;
+            status.write(
+                if self.noise_filter { "ON" } else { "OFF" },
+                if self.noise_filter {
+                    "\x1b[1;32m"
+                } else {
+                    "\x1b[2m"
+                },
+            )?;
+            if self.noise_filter {
+                status.write(" ", "\x1b[2m")?;
+            }
+            status.write(" │ WPM ", "\x1b[2m")?;
+            status.write(&self.wpm.to_string(), "\x1b[1m")?;
+            if self.transmitting {
+                status.write(" │ TX", "\x1b[1;95m")?;
+            }
+            status.write(" │ ", "\x1b[2m")?;
+            write_meter(&mut status, self.level, self.peak)?;
+        }
+        if brain {
+            write!(output, "\x1b[{}G\u{1f9e0}", columns - 1)?;
+        }
+        for index in 0..info_rows {
+            write!(output, "\x1b[{};1H", index + 2)?;
+            let mut line = StatusLine::new(output, width);
+            let slot_offset = info_rows.saturating_sub(self.recent_callsigns.len());
+            let slot = index.checked_sub(slot_offset);
+            let info = if self.callsign_error.is_some() && index == 0 {
+                self.recent_callsigns
+                    .last()
+                    .map(|(_, info)| info.as_str())
+            } else {
+                self.recent_callsigns
+                    .get(slot.unwrap_or(usize::MAX))
+                    .map(|(_, info)| info.as_str())
+            };
+            if index == 0 {
+                if let Some(error) = &self.callsign_error {
+                    let message = if self.callsigns.is_some() {
+                        format!("CTY! {} · {error}", info.unwrap_or(&self.callsign_info))
+                    } else {
+                        format!("CTY: {error}")
+                    };
+                    line.write(&message, "\x1b[2m")?;
+                } else {
+                        let info = info.unwrap_or(&self.callsign_info);
+                        if info == "Waiting for callsigns..." {
+                            line.write(info, "\x1b[3;2m")?;
+                        } else {
+                            line.write(info, "\x1b[2m")?;
+                        }
+                }
+            } else if let Some(info) = info {
+                line.write(info, "\x1b[2m")?;
+            }
+        }
+        write!(output, "\x1b[{};1H", info_rows + 2)?;
+
+        let mut row_starts = VecDeque::from([0]);
+        let mut column = 0;
+        for (index, (_, character, _)) in self.text.iter().enumerate() {
+            if *character == '\n' {
+                row_starts.push_back(index + 1);
+                column = 0;
+            } else {
+                if column >= width {
+                    row_starts.push_back(index);
+                    column = 0;
+                }
+                column += character.width().unwrap_or(0).max(1);
+            }
+            if row_starts.len() > height {
+                row_starts.pop_front();
+            }
+        }
+        let start = *row_starts.front().unwrap_or(&0);
+        let mut current_style = TextStyle::Normal;
+        let mut current_green = false;
+        let mut column = 0;
+        for (index, (_, character, style)) in self.text.iter().skip(start).enumerate() {
+            if *character == '\n' {
+                write!(output, "\r\n")?;
+                column = 0;
+                continue;
+            }
+            if column >= width {
+                write!(output, "\r\n")?;
+                column = 0;
+            }
+            let green = self
+                .callsign_marks
+                .get(start + index)
+                .copied()
+                .unwrap_or(false)
+                && !matches!(*style, TextStyle::Pending | TextStyle::Transmitted);
+            if *style != current_style || green != current_green {
+                write!(
+                    output,
+                    "{}",
+                    if green {
+                        "\x1b[1;92m"
+                    } else {
+                        match style {
+                            TextStyle::Normal => "\x1b[0m",
+                            TextStyle::Pending => "\x1b[1;93m",
+                            TextStyle::Changed => "\x1b[0;96m",
+                            TextStyle::Transmitted => "\x1b[0;95m",
+                        }
+                    }
+                )?;
+                current_style = *style;
+                current_green = green;
+            }
+            write!(output, "{character}")?;
+            column += character.width().unwrap_or(0).max(1);
+        }
+        if current_style != TextStyle::Normal || current_green {
+            write!(output, "\x1b[0m")?;
+        }
+        if input_rows > 0 {
+            write!(output, "\x1b[{};1H", rows)?;
+            let prompt = "TX> ";
+            write!(output, "\x1b[0;36m{prompt}\x1b[0m")?;
+            let available = width.saturating_sub(prompt.len());
+            if let Some(error) = &self.input_error {
+                write!(output, "\x1b[0;91m")?;
+                for c in error.chars().take(available) {
+                    write!(output, "{c}")?;
+                }
+                write!(output, "\x1b[0m")?;
+            } else if let Some(input) = &self.input {
+                let skip = input.len().saturating_sub(available);
+                write!(output, "{}", &input[skip..])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct StatusLine<'a, W> {
+    output: &'a mut W,
+    remaining: usize,
+}
+
+impl<'a, W: Write> StatusLine<'a, W> {
+    fn new(output: &'a mut W, width: usize) -> Self {
+        Self {
+            output,
+            remaining: width,
+        }
+    }
+
+    fn write(&mut self, text: &str, style: &str) -> io::Result<()> {
+        let visible: String = text
+            .chars()
+            .take_while(|character| {
+                let width = character.width().unwrap_or(0);
+                if width > self.remaining {
+                    return false;
+                }
+                self.remaining -= width;
+                true
+            })
+            .collect();
+        if !visible.is_empty() {
+            write!(self.output, "{style}{visible}\x1b[0m")?;
+        }
+        Ok(())
+    }
+}
+
+fn write_meter<W: Write>(status: &mut StatusLine<'_, W>, level: f64, peak: f64) -> io::Result<()> {
+    for (index, cell) in level_meter(level, peak).chars().enumerate() {
+        let (text, style) = match cell {
+            '│' => ("┃", PEAK_STYLE),
+            '░' => (" ", "\x1b[48;5;237m"),
+            _ if index >= 14 => ("█", "\x1b[1;31;48;5;237m"),
+            _ if index >= 10 => ("█", "\x1b[1;33;48;5;237m"),
+            _ => ("█", "\x1b[1;32;48;5;237m"),
+        };
+        status.write(text, style)?;
+    }
+    Ok(())
+}
+
+fn level_meter(level: f64, peak: f64) -> String {
+    fn cells(level: f64) -> usize {
+        if level <= 0.0 {
+            return 0;
+        }
+        (((20.0 * level.log10() + 60.0) / 60.0).clamp(0.0, 1.0) * METER_WIDTH as f64).ceil()
+            as usize
+    }
+
+    let active = cells(level);
+    let peak = cells(peak);
+    (0..METER_WIDTH)
+        .map(|index| {
+            if peak > 0 && index == peak - 1 {
+                '│'
+            } else if index < active {
+                '█'
+            } else {
+                '░'
+            }
+        })
+        .collect()
+}
+
+fn mark_changed_words(original: &str, replacement: &str) -> Vec<(char, bool)> {
+    let before: Vec<&str> = original.split_whitespace().collect();
+    let after: Vec<&str> = replacement.split_whitespace().collect();
+    let mut lengths = vec![vec![0usize; after.len() + 1]; before.len() + 1];
+    for i in (0..before.len()).rev() {
+        for j in (0..after.len()).rev() {
+            lengths[i][j] = if before[i] == after[j] {
+                1 + lengths[i + 1][j + 1]
+            } else {
+                lengths[i + 1][j].max(lengths[i][j + 1])
+            };
+        }
+    }
+    let mut unchanged = vec![false; after.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < before.len() && j < after.len() {
+        if before[i] == after[j] {
+            unchanged[j] = true;
+            i += 1;
+            j += 1;
+        } else if lengths[i + 1][j] >= lengths[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let mut word = 0;
+    let mut in_word = false;
+    replacement
+        .chars()
+        .map(|character| {
+            if character.is_whitespace() {
+                if in_word {
+                    word += 1;
+                    in_word = false;
+                }
+                (character, false)
+            } else {
+                in_word = true;
+                (character, !unchanged[word])
+            }
+        })
+        .collect()
+}
+
+#[repr(C)]
+struct WindowSize {
+    rows: u16,
+    columns: u16,
+    xpixel: u16,
+    ypixel: u16,
+}
+
+fn terminal_size() -> (usize, usize) {
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+    }
+    const TIOCGWINSZ: usize = 0x5413;
+    let mut size = WindowSize {
+        rows: 0,
+        columns: 0,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    // Linux TIOCGWINSZ writes a winsize structure for the stdout terminal.
+    let result = unsafe { ioctl(1, TIOCGWINSZ, &mut size) };
+    if result == 0 && size.columns >= 2 && size.rows >= 2 {
+        (usize::from(size.columns), usize::from(size.rows))
+    } else {
+        (80, 24)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_reply_preserves_source_ids_for_overlapping_corrections() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "CQ TEST "
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Pending)),
+        );
+        display.uncorrected(0, 3).unwrap();
+        assert!(matches!(display.text[0], (0, 'C', TextStyle::Normal)));
+        assert!(matches!(display.text[2], (2, ' ', TextStyle::Normal)));
+        assert!(matches!(display.text[3], (3, 'T', TextStyle::Pending)));
+        assert!(display.replace_text(3, 8, "CQ "));
+        let text: String = display.text.iter().map(|(_, c, _)| c).collect();
+        assert_eq!(text, "CQ CQ ");
+    }
+
+    #[test]
+    fn incomplete_ollama_status_is_visible_in_wide_and_compact_terminals() {
+        let mut display = Display::new(true, 600.0);
+        for phase in [Phase::Incomplete, Phase::Invalid] {
+            display.update_ollama_status(Status { phase }, Instant::now());
+            for width in [40, 80] {
+                let mut output = Vec::new();
+                display.render(&mut output, width, 4).unwrap();
+                assert!(String::from_utf8(output).unwrap().contains("Ollama!"));
+            }
+        }
+    }
+
+    #[test]
+    fn transmitted_text_preserves_source_ranges_and_its_colour() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "RX".chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.next_source = 2;
+        display.push_transmitted(' ');
+        display.push_transmitted('T');
+        display.push_transmitted('X');
+        display.push_transmitted(' ');
+        display.text.push_back((2, 'R', TextStyle::Normal));
+        display.text.push_back((3, 'X', TextStyle::Normal));
+        assert!(display.replace_text(0, 2, "OK"));
+        assert!(display.replace_text(2, 4, "CQ"));
+        let text: String = display.text.iter().map(|(_, c, _)| c).collect();
+        assert_eq!(text, "OK TX CQ");
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 5).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("\x1b[0;95m TX \x1b[0;96mCQ"));
+    }
+
+    #[test]
+    fn input_reserves_bottom_line() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_input();
+        display.input = Some("CQ TEST".into());
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 6).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("\x1b[6;1H\x1b[0;36mTX> \x1b[0mCQ TEST"));
+    }
+
+    #[test]
+    fn transmit_starts_and_ends_on_separate_lines() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_input();
+        display.text.extend("RX".chars().map(|c| (0, c, TextStyle::Normal)));
+
+        display.transmit_start().unwrap();
+        display.transmitted('T').unwrap();
+        display.transmitted('X').unwrap();
+        display.transmit_end().unwrap();
+
+        let text: String = display.text.iter().map(|(_, c, _)| c).collect();
+        assert_eq!(text, "RX\nTX\n");
+    }
+
+    #[test]
+    fn callsign_highlighting_respects_pending_and_rechecks_corrections() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42.0:-12.0:-1:I:I,IZ;").unwrap());
+        display.text.extend(
+            "CQ IZ1ABC "
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.update_callsigns();
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 100, 4).unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output
+            .contains("IZ1ABC · Italy · EU · CQ 15 · ITU 28 · lat 42.0 lon E +12.00 · UTC+1.0"));
+        assert!(output.ends_with("CQ \x1b[1;92mIZ1ABC\x1b[0m "));
+        display.callsign_error = Some("download fallito".into());
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 100, 4).unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("CTY! IZ1ABC · Italy"));
+        assert!(output.contains("download fallito"));
+        display.callsign_error = None;
+
+        assert!(display.mark_pending(3, 9));
+        display.update_callsigns();
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 100, 4).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("CQ \x1b[1;93mIZ1ABC\x1b[0m "));
+
+        assert!(display.replace_text(3, 9, "IZ1XYZ"));
+        display.update_callsigns();
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 100, 4).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("CQ \x1b[1;92mIZ1XYZ\x1b[0m "));
+    }
+
+    #[test]
+    fn incomplete_callsign_is_not_validated_until_idle_or_end() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        display.text.extend(
+            "IZ1ABC"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.update_callsigns();
+        assert!(!display.callsign_marks.iter().any(|marked| *marked));
+        assert_eq!(display.callsign_info, "Waiting for callsigns...");
+        display.word_complete = true;
+        display.update_callsigns();
+        assert!(display.callsign_marks.iter().all(|marked| *marked));
+        assert!(display.callsign_info.is_empty());
+    }
+
+    #[test]
+    fn shows_three_most_recent_distinct_callsigns_and_revises_them() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        let text = "IZ1AAA IZ1BBB IZ1CCC IZ1BBB IZ1DDD ";
+        display.text.extend(
+            text.chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.update_callsigns();
+        let names = |display: &Display| {
+            display
+                .recent_callsigns
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&display), ["IZ1BBB", "IZ1CCC", "IZ1DDD"]);
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 120, 8).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        for (row, name) in [(2, "IZ1BBB"), (3, "IZ1CCC"), (4, "IZ1DDD")] {
+            assert!(rendered.contains(&format!("\x1b[{row};1H\x1b[2m{name}")));
+        }
+        assert!(rendered.contains("\x1b[5;1H"));
+
+        let start = text.find("IZ1DDD").unwrap() as u64;
+        assert!(display.mark_pending(start, start + 6));
+        display.update_callsigns();
+        assert_eq!(names(&display), ["IZ1BBB", "IZ1CCC", "IZ1DDD"]);
+        assert!(display.replace_text(start, start + 6, "IZ1EEE"));
+        display.update_callsigns();
+        assert_eq!(names(&display), ["IZ1BBB", "IZ1CCC", "IZ1EEE"]);
+    }
+
+    #[test]
+    fn reserves_callsign_rows_even_when_empty_and_preserves_a_text_row() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 8).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("\x1b[2;1H"));
+        assert!(rendered.contains("\x1b[3;1H\x1b[4;1H\x1b[5;1H"));
+
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("\x1b[3;1H"));
+        assert!(!rendered.contains("\x1b[4;1H"));
+    }
+
+    #[test]
+    fn receive_pause_preserves_correction_ranges_and_scrolls_by_lines() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_input();
+        display.text.extend(
+            "ONE TWO"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Pending)),
+        );
+        display.receive_pause().unwrap();
+        display.receive_pause().unwrap();
+        display.text.extend(
+            " THREE"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| ((i + 7) as u64, c, TextStyle::Normal)),
+        );
+        assert!(display.replace_text(0, 7, "ONE"));
+        let text: String = display.text.iter().map(|(_, c, _)| c).collect();
+        assert_eq!(text, "ONE\n THREE");
+
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 5).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("ONE\r\n THREE"), "{rendered:?}");
+
+        display.text.push_back((u64::MAX, '\n', TextStyle::Normal));
+        display.text.push_back((13, 'X', TextStyle::Normal));
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 4).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(!rendered.contains("ONE"));
+        assert!(rendered.contains(" THREE\r\nX"), "{rendered:?}");
+    }
+
+    #[test]
+    fn redraw_keeps_status_separate_and_wraps_continuous_text() {
+        let mut display = Display::new(false, 600.0);
+        display.text.extend(
+            "ABCDEFGHIJK"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.wpm = 20;
+        display.level = 0.125;
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 6, 3).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "\x1b[H\x1b[2JFreq:\x1b[2;1HFGHIJ\r\nK"
+        );
+    }
+
+    #[test]
+    fn corrections_replace_only_their_original_range() {
+        let mut display = Display::new(false, 600.0);
+        display.text.extend(
+            "HILLO WORLD"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        assert!(display.replace_text(0, 5, "HELLO!"));
+        assert!(display.replace_text(6, 11, "CW"));
+        assert_eq!(
+            display.text.iter().map(|(_, c, _)| c).collect::<String>(),
+            "HELLO! CW"
+        );
+    }
+
+    #[test]
+    fn highlights_only_changed_or_added_words_across_redraws() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "CQ 5NN DE IZ1ABC"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        assert!(display.replace_text(0, 16, "CQ 599 DE IZ1ABC TEST"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("CQ \x1b[0;96m599\x1b[0m DE IZ1ABC \x1b[0;96mTEST\x1b[0m"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .contains("\x1b[0;96m599\x1b[0m"));
+    }
+
+    #[test]
+    fn pending_ranges_become_normal_or_changed_when_their_reply_arrives() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "CQ 5NN DE TEST"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        assert!(display.mark_pending(0, 7));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("\x1b[1;93mCQ 5NN \x1b[0mDE TEST"));
+
+        assert!(display.mark_pending(7, 14));
+        assert!(display.replace_text(0, 7, "CQ 599 "));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("CQ \x1b[0;96m599\x1b[0m \x1b[1;93mDE TEST\x1b[0m"));
+
+        assert!(display.replace_text(7, 14, "DE TEST"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("CQ \x1b[0;96m599\x1b[0m DE TEST"));
+    }
+
+    #[test]
+    fn overlapping_window_tail_stays_pending_until_revised() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "S9A TEST S9A TEST"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        assert!(display.mark_pending(0, 17));
+        assert!(display.replace_text(0, 9, "S59A TEST "));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("\x1b[0;96mS59A\x1b[0m TEST \x1b[1;93mS9A TEST\x1b[0m"));
+
+        assert!(display.replace_text(9, 17, "S59A TEST"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("\x1b[0;96mS59A\x1b[0m TEST \x1b[0;96mS59A\x1b[0m TEST"));
+    }
+
+    #[test]
+    fn a_reply_for_trimmed_history_clears_remaining_pending_style() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "BC".chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64 + 1, c, TextStyle::Pending)),
+        );
+        assert!(display.replace_text(0, 3, "XYZ"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().ends_with("\x1b[2;1HBC"));
+    }
+
+    #[test]
+    fn unchanged_words_remain_uncolored_after_insertions_and_deletions() {
+        let marked = mark_changed_words("CQ CQ DE OLD 5NN", "CQ NEW CQ DE 599");
+        let changed: String = marked
+            .iter()
+            .filter(|(_, changed)| *changed)
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(changed, "NEW599");
+        assert!(mark_changed_words("CQ  CQ", "CQ CQ")
+            .iter()
+            .all(|(_, changed)| !changed));
+        assert!(mark_changed_words("CQ", "").is_empty());
+    }
+
+    #[test]
+    fn highlighted_text_wraps_and_resets_terminal_color() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend(
+            "OLD"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        assert!(display.replace_text(0, 3, "ABCDEFG"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 6, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("\x1b[0;96mABCDE\r\nFG\x1b[0m"));
+        assert!(!display.replace_text(0, 0, "X"));
+    }
+
+    #[test]
+    fn corrected_text_clears_bold_after_pending_text() {
+        let mut display = Display::new(true, 600.0);
+        display.text.push_back((0, 'A', TextStyle::Pending));
+        display.text.push_back((1, 'B', TextStyle::Changed));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("\x1b[1;93mA\x1b[0;96mB\x1b[0m"));
+    }
+
+    #[test]
+    fn brain_is_right_aligned_and_visible_after_completion() {
+        let mut display = Display::new(true, 600.0);
+        let now = Instant::now();
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        assert!(!String::from_utf8(bytes).unwrap().contains('\u{1f9e0}'));
+        display.update_ollama_status(
+            Status {
+                phase: Phase::Working,
+            },
+            now,
+        );
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\x1b[79G\u{1f9e0}\x1b[2;1H"));
+        assert!(!text.contains("Ollama"));
+        display.update_ollama_status(
+            Status {
+                phase: Phase::Ready,
+            },
+            now,
+        );
+        assert!(display.brain_visible(now + Duration::from_secs(1)));
+        assert!(!display.brain_visible(now + BRAIN_HOLD));
+        display.update_ollama_status(
+            Status {
+                phase: Phase::Working,
+            },
+            now + Duration::from_secs(1),
+        );
+        assert!(display.brain_visible(now + Duration::from_secs(3)));
+        display.update_ollama_status(
+            Status {
+                phase: Phase::Ready,
+            },
+            now + Duration::from_secs(3),
+        );
+        assert!(display.brain_visible(now + Duration::from_secs(4)));
+        assert!(!display.brain_visible(now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn status_shows_filter_state_and_clips_unicode_safely() {
+        let mut display = Display::new(true, 600.0);
+        display.noise_filter = true;
+        display.ollama = Some(Status {
+            phase: Phase::Working,
+        });
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("NR \x1b[0m\x1b[1;32mON\x1b[0m"));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 23, 3).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("NR: ON"));
+        assert!(text.contains("\x1b[22G\u{1f9e0}\x1b[2;1H"));
+    }
+
+    #[test]
+    fn filter_toggle_keeps_wpm_and_meter_in_place() {
+        fn status_line(display: &Display, columns: usize) -> String {
+            let mut output = Vec::new();
+            display.render(&mut output, columns, 3).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let status = output.split("\x1b[2;1H").next().unwrap();
+            let mut characters = status.chars();
+            let mut visible = String::new();
+            while let Some(character) = characters.next() {
+                if character == '\x1b' {
+                    for character in characters.by_ref() {
+                        if character.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                } else {
+                    visible.push(character);
+                }
+            }
+            visible
+        }
+
+        for columns in [55, 80] {
+            let mut display = Display::new(false, 600.0);
+            display.update_level(0.01, 0.1, Instant::now());
+            let off = status_line(&display, columns);
+            display.noise_filter = true;
+            let on = status_line(&display, columns);
+            for label in ["WPM", "█"] {
+                let column = |line: &str| {
+                    line[..line.find(label).unwrap()]
+                        .chars()
+                        .map(|character| character.width().unwrap_or(0))
+                        .sum::<usize>()
+                };
+                assert_eq!(column(&on), column(&off), "{label}, {columns} columns");
+            }
+        }
+    }
+
+    #[test]
+    fn level_meter_holds_peak_and_expires_or_rises() {
+        let mut display = Display::new(false, 600.0);
+        let now = Instant::now();
+        display.update_level(0.1, 0.5, now);
+        assert_eq!(level_meter(display.level, display.peak), "███████████░░░│░");
+        display.update_level(0.0, 0.0, now + Duration::from_secs(1));
+        assert_eq!(level_meter(display.level, display.peak), "███░░░░░░░░░░░│░");
+        display.update_level(0.1, 1.0, now + Duration::from_secs(1));
+        assert_eq!(level_meter(display.level, display.peak), "███████████░░░░│");
+        display.update_level(0.0, 0.0, now + Duration::from_secs(3));
+        assert_eq!(level_meter(display.level, display.peak), "░░░░░░░░░░░░░░░░");
+        display.update_level(0.0, 0.0, now + Duration::from_secs(4));
+        assert_eq!(level_meter(display.level, display.peak), "░░░░░░░░░░░░░░░░");
+    }
+
+    #[test]
+    fn meter_uses_logarithmic_scale_and_falls_slowly() {
+        assert_eq!(level_meter(0.001, 0.0), "░░░░░░░░░░░░░░░░");
+        assert_eq!(level_meter(0.01, 0.0), "██████░░░░░░░░░░");
+        assert_eq!(level_meter(0.1, 0.0), "███████████░░░░░");
+        assert_eq!(level_meter(1.0, 0.0), "████████████████");
+
+        let now = Instant::now();
+        let mut display = Display::new(false, 600.0);
+        display.update_level(1.0, 1.0, now);
+        display.update_level(0.0, 0.0, now + Duration::from_secs(1));
+        assert_eq!(level_meter(display.level, 0.0), "████████░░░░░░░░");
+        display.update_level(0.5, 0.5, now + Duration::from_millis(1100));
+        assert_eq!(display.level, 0.5);
+        display.update_level(0.0, 0.0, now + Duration::from_secs(4));
+        assert_eq!(display.level, 0.0);
+
+        let mut frequent = Display::new(false, 600.0);
+        frequent.update_level(1.0, 1.0, now);
+        for i in 1..=10 {
+            frequent.update_level(0.0, 0.0, now + Duration::from_millis(i * 100));
+        }
+        let mut infrequent = Display::new(false, 600.0);
+        infrequent.update_level(1.0, 1.0, now);
+        infrequent.update_level(0.0, 0.0, now + Duration::from_secs(1));
+        assert!((frequent.level - infrequent.level).abs() < 1e-12);
+    }
+
+    #[test]
+    fn meter_is_in_status_and_does_not_displace_text() {
+        let mut display = Display::new(false, 600.0);
+        display.update_level(0.01, 0.1, Instant::now());
+        display.text.push_back((0, 'E', TextStyle::Normal));
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 80, 3).unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("WPM \x1b[0m\x1b[1m0\x1b[0m"));
+        assert!(output.contains("\x1b[1;32;48;5;237m█\x1b[0m"));
+        assert!(output.contains("\x1b[1;95;48;5;237m┃\x1b[0m"));
+        assert!(output.contains("\x1b[48;5;237m \x1b[0m"));
+        assert!(!output.contains("Livello:"));
+        assert!(output.ends_with("\x1b[2;1HE"));
+        assert_eq!(level_meter(2.0, 2.0), "███████████████│");
+    }
+
+    #[test]
+    fn peak_and_empty_meter_share_background_in_compact_and_wide_status() {
+        let mut display = Display::new(false, 600.0);
+        display.update_level(0.01, 0.1, Instant::now());
+        display.text.push_back((0, 'E', TextStyle::Normal));
+        for columns in [55, 80] {
+            let mut bytes = Vec::new();
+            display.render(&mut bytes, columns, 3).unwrap();
+            let output = String::from_utf8(bytes).unwrap();
+            assert!(output.contains("\x1b[1;95;48;5;237m┃\x1b[0m"));
+            assert!(output.contains("\x1b[48;5;237m \x1b[0m"));
+            assert!(output.ends_with("\x1b[2;1HE"));
+        }
+    }
+
+    #[test]
+    fn wide_status_has_colored_meter_and_fits_before_brain() {
+        let mut display = Display::new(true, 600.0);
+        display.update_level(1.0, 1.0, Instant::now());
+        display.update_ollama_status(
+            Status {
+                phase: Phase::Working,
+            },
+            Instant::now(),
+        );
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 60, 3).unwrap();
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("\x1b[1;36m CW \x1b[0m"));
+        assert!(output.contains("\x1b[1;32;48;5;237m█\x1b[0m"));
+        assert!(output.contains("\x1b[1;33;48;5;237m█\x1b[0m"));
+        assert!(output.contains("\x1b[1;31;48;5;237m█\x1b[0m"));
+        assert!(output.contains("\x1b[59G\u{1f9e0}\x1b[2;1H"));
+
+        let status = output
+            .split("\x1b[59G")
+            .next()
+            .unwrap()
+            .strip_prefix("\x1b[H\x1b[2J")
+            .unwrap();
+        let mut visible = 0;
+        let mut escape = false;
+        for character in status.chars() {
+            if character == '\x1b' {
+                escape = true;
+            } else if escape && character == 'm' {
+                escape = false;
+            } else if !escape {
+                visible += character.width().unwrap_or(0);
+            }
+        }
+        assert!(visible <= 57);
+    }
+}

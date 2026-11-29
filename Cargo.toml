@@ -1,0 +1,13 @@
+[package]
+name = "cwvista"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time Morse audio decoder for Linux"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+signal-hook = { version = "0.3", default-features = false }
+unicode-width = "0.2"
+ureq = { version = "2", default-features = false, features = ["json"] }

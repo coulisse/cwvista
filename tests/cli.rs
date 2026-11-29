@@ -1,0 +1,783 @@
+use std::f64::consts::PI;
+use std::io::Read;
+use std::io::Write;
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn debug_path() -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "cwvista-debug-test-{}-{}.log",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn audio(rate: u32, wpm: f64) -> Vec<u8> {
+    let dot = (rate as f64 * 1.2 / wpm).round() as usize;
+    let mut pcm = Vec::new();
+    let mut index = 0usize;
+    let mut segment = |on: bool, units: usize| {
+        for _ in 0..dot * units {
+            let value = if on {
+                (12000.0 * (2.0 * PI * 600.0 * index as f64 / rate as f64).sin()) as i16
+            } else {
+                0
+            };
+            pcm.extend_from_slice(&value.to_le_bytes());
+            index += 1;
+        }
+    };
+    segment(false, 7);
+    for (word_index, word) in ["...", "---", "...", "...", "---", "..."]
+        .iter()
+        .enumerate()
+    {
+        for (i, element) in word.chars().enumerate() {
+            if i > 0 {
+                segment(false, 1);
+            }
+            segment(true, if element == '.' { 1 } else { 3 });
+        }
+        segment(false, if word_index == 2 { 7 } else { 3 });
+    }
+    segment(false, 7);
+    pcm
+}
+
+fn run_with_input(args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn decodes_streamed_pcm_at_multiple_sample_rates() {
+    for rate in [8000, 48000] {
+        let output = run_with_input(
+            &["--stdin", "--rate", &rate.to_string()],
+            &audio(rate, 20.0),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "SOS SOS");
+    }
+}
+
+#[test]
+fn status_does_not_change_decoded_output() {
+    let output = run_with_input(&["--stdin", "--status"], &audio(8000, 20.0));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "SOS SOS");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Livello:"));
+    assert!(!output.stderr.contains(&b'\r'));
+}
+
+#[test]
+fn rejects_truncated_pcm_and_invalid_options() {
+    let output = run_with_input(&["--stdin"], &[0]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("campione troncato"));
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(["--frequency", "NaN"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(["--output-device", ""])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--output-device"));
+}
+
+#[test]
+fn help_lists_every_supported_option() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for option in [
+        "--device",
+        "--output-device",
+        "--stdin",
+        "--rate",
+        "--frequency",
+        "--threshold",
+        "--wpm",
+        "--status",
+        "--callsigns",
+        "--ollama",
+        "--ollama-model",
+        "--ollama-port",
+        "--ollama-prompt",
+        "--ollama-debug",
+        "-h, --help",
+    ] {
+        assert!(help.contains(option), "missing {option}");
+    }
+}
+
+#[test]
+fn callsigns_without_a_shared_terminal_preserve_plain_stdout() {
+    let output = run_with_input(&["--stdin", "--callsigns"], &audio(8000, 20.0));
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "SOS SOS");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("riconoscimento disattivato"));
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 1024];
+    let (header_end, content_length) = loop {
+        let count = stream.read(&mut chunk).unwrap();
+        assert_ne!(count, 0);
+        bytes.extend_from_slice(&chunk[..count]);
+        if let Some(position) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..position]);
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            break (position + 4, length);
+        }
+    };
+    while bytes.len() < header_end + content_length {
+        let count = stream.read(&mut chunk).unwrap();
+        assert_ne!(count, 0);
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    let request_line = String::from_utf8_lossy(&bytes[..header_end])
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = String::from_utf8(bytes[header_end..header_end + content_length].to_vec()).unwrap();
+    (request_line, body)
+}
+
+fn respond_model_exists(stream: &mut std::net::TcpStream) {
+    let body = r#"{"details":{}}"#;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+}
+
+fn mock_ollama(status: &str, body: &str) -> (u16, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, show_body) = read_request(&mut stream);
+        assert!(path.starts_with("POST /api/show "));
+        let show: serde_json::Value = serde_json::from_str(&show_body).unwrap();
+        assert!(show["model"].is_string());
+        respond_model_exists(&mut stream);
+        drop(stream);
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_request(&mut stream);
+        assert!(path.starts_with("POST /api/generate "));
+        let generate: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(show["model"], generate["model"]);
+        stream.write_all(response.as_bytes()).unwrap();
+        body
+    });
+    (port, server)
+}
+
+#[test]
+fn missing_model_fails_before_reading_audio() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_request(&mut stream);
+        assert!(path.starts_with("POST /api/show "));
+        let response = r#"{"error":"model 'qwen3:8b' not found"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )
+        .unwrap();
+        body
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args([
+            "--stdin",
+            "--ollama",
+            "--ollama-model",
+            "qwen3:8b",
+            "--ollama-port",
+            &port.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("il programma ha atteso l'audio prima di segnalare il modello mancante");
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+    assert_eq!(request["model"], "qwen3:8b");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("qwen3:8b"));
+    assert!(error.contains("non installato"));
+    assert!(error.contains("ollama pull qwen3:8b"));
+}
+
+#[test]
+fn unavailable_ollama_is_distinguished_from_missing_model() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("impossibile verificare il modello Ollama"));
+    assert!(!error.contains("non installato"));
+}
+
+#[test]
+fn invalid_preflight_responses_are_not_reported_as_missing_models() {
+    for (status, body, expected) in [
+        (
+            "500 Internal Server Error",
+            r#"{"error":"server failure"}"#,
+            "HTTP 500",
+        ),
+        (
+            "404 Not Found",
+            r#"{"error":"endpoint not found"}"#,
+            "HTTP 404",
+        ),
+        ("200 OK", "not json", "risposta verifica Ollama non valida"),
+        ("200 OK", "{}", "senza dettagli del modello"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _) = read_request(&mut stream);
+            assert!(path.starts_with("POST /api/show "));
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+            .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("non installato"));
+    }
+}
+
+#[test]
+fn ollama_corrects_decoded_audio_instead_of_printing_raw_text() {
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"CQ CQ","done":true,"done_reason":"stop"}"#,
+    );
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--status",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+        ],
+        &audio(8000, 20.0),
+    );
+    let body: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+    assert_eq!(body["prompt"], "SOS SOS");
+    assert_eq!(body["model"], "qwen2.5:0.5b");
+    assert_eq!(body["options"]["temperature"], 0);
+    assert_eq!(body["options"]["top_p"], 0.1);
+    assert_eq!(body["options"]["repeat_penalty"], 1.2);
+    let system =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ollama-prompt.md")).unwrap();
+    assert_eq!(body["system"], system);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"CQ CQ");
+    let status = String::from_utf8_lossy(&output.stderr);
+    assert!(status.contains('\u{1f9e0}'));
+    assert!(!status.contains("Ollama:"));
+}
+
+#[test]
+fn overlapping_windows_revise_held_text_without_duplicate_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while requests.len() < 3 && std::time::Instant::now() < deadline {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            let (path, body) = read_request(&mut stream);
+            if path.starts_with("POST /api/show ") {
+                respond_model_exists(&mut stream);
+                continue;
+            }
+            assert!(path.starts_with("POST /api/generate "));
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let text = body["prompt"].as_str().unwrap();
+            let corrected = match requests.len() {
+                0 => text.replace("SOS", "S0S0"),
+                1 => text.replace("SOS", "S0S"),
+                _ => text.replace("SOS", "SOSS"),
+            };
+            let response = serde_json::json!({
+                "response": corrected, "done": true, "done_reason": "stop"
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+            requests.push(body);
+        }
+        requests
+    });
+    let mut input = Vec::new();
+    for _ in 0..8 {
+        input.extend(audio(8000, 20.0));
+    }
+    let output = run_with_input(
+        &["--stdin", "--ollama", "--ollama-port", &port.to_string()],
+        &input,
+    );
+    let requests = server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["prompt"], "SOS SOS SOS SOS SOS SOS SOS SOS");
+    assert_eq!(requests[1]["prompt"], requests[0]["prompt"]);
+    assert_eq!(
+        requests[2]["prompt"],
+        "SOS SOS SOS SOS SOS SOS SOS SOS SOS SOS"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "{}{}{}",
+            "S0S0 ".repeat(4),
+            "S0S ".repeat(4),
+            "SOSS ".repeat(7) + "SOSS"
+        )
+    );
+}
+
+#[test]
+fn short_block_is_sent_after_inactivity_before_eof() {
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"SOS SOS","done":true,"done_reason":"stop"}"#,
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&audio(8000, 20.0))
+        .unwrap();
+    let (sender, received) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        sender.send(server.join()).unwrap();
+    });
+    let request = match received.recv_timeout(std::time::Duration::from_secs(8)) {
+        Ok(request) => request.unwrap(),
+        Err(error) => {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("nessuna richiesta durante la pausa: {error}");
+        }
+    };
+    let body: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(body["prompt"], "SOS SOS");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SOS SOS");
+}
+
+#[test]
+fn ollama_selected_qwen_models_use_zero_temperature() {
+    for (model, disable_thinking) in [
+        ("qwen2.5:3b", false),
+        ("qwen2.5:7b", false),
+        ("qwen3:8b", true),
+        ("library/qwen3:8b", true),
+    ] {
+        let (port, server) = mock_ollama(
+            "200 OK",
+            r#"{"response":"SOS SOS","done":true,"done_reason":"stop"}"#,
+        );
+        let output = run_with_input(
+            &[
+                "--stdin",
+                "--ollama",
+                "--ollama-model",
+                model,
+                "--ollama-port",
+                &port.to_string(),
+            ],
+            &audio(8000, 20.0),
+        );
+        let body: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"SOS SOS");
+        assert_eq!(body["model"], model);
+        assert_eq!(body["options"]["temperature"], 0);
+        if disable_thinking {
+            assert_eq!(body["think"], false);
+        } else {
+            assert!(body.get("think").is_none());
+        }
+    }
+}
+
+#[test]
+fn ollama_reports_unchanged_response() {
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"SOS SOS","done":true,"done_reason":"stop"}"#,
+    );
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--status",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+        ],
+        &audio(8000, 20.0),
+    );
+    server.join().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SOS SOS");
+    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f9e0}'));
+}
+
+#[test]
+fn ollama_errors_are_reported() {
+    let (port, server) = mock_ollama(
+        "500 Internal Server Error",
+        r#"{"error":"model unavailable"}"#,
+    );
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--status",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+        ],
+        &audio(8000, 20.0),
+    );
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Ollama"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f9e0}'));
+}
+
+#[test]
+fn ollama_uses_the_selected_prompt_file() {
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"SOS SOS","done":true,"done_reason":"stop"}"#,
+    );
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+            "--ollama-prompt",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/custom-prompt.md"
+            ),
+        ],
+        &audio(8000, 20.0),
+    );
+    let body: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(body["system"], "Prompt personalizzato per la prova.\n");
+}
+
+#[test]
+fn missing_prompt_is_reported_before_capture() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args([
+            "--ollama",
+            "--ollama-prompt",
+            "/nonexistent-cwvista-prompt.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("impossibile leggere il prompt"));
+}
+
+#[test]
+fn debug_log_contains_actual_request_and_response_and_appends() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = debug_path();
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"CQ CQ","done":true,"done_reason":"stop"}"#,
+    );
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+            "--ollama-prompt",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/custom-prompt.md"
+            ),
+            "--ollama-debug",
+            path.to_str().unwrap(),
+        ],
+        &audio(8000, 20.0),
+    );
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"CQ CQ");
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(log, "\n--- Input ---\nSOS SOS\n\n--- Output ---\nCQ CQ\n");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+        0
+    );
+
+    let (port, server) = mock_ollama("500 Internal Server Error", r#"{"error":"unavailable"}"#);
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+            "--ollama-debug",
+            path.to_str().unwrap(),
+        ],
+        &audio(8000, 20.0),
+    );
+    server.join().unwrap();
+    assert!(!output.status.success());
+    let appended = std::fs::read_to_string(&path).unwrap();
+    assert!(appended.starts_with(&log));
+    assert_eq!(appended, format!("{log}\n--- Input ---\nSOS SOS\n"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Ollama"));
+
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"CQ CQ CQ","done":true,"done_reason":"length"}"#,
+    );
+    let output = run_with_input(
+        &[
+            "--stdin",
+            "--ollama",
+            "--ollama-port",
+            &port.to_string(),
+            "--ollama-debug",
+            path.to_str().unwrap(),
+        ],
+        &audio(8000, 20.0),
+    );
+    server.join().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("risposta Ollama incompleta"));
+    assert_eq!(output.stdout, b"SOS SOS");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{appended}\n--- Input ---\nSOS SOS\n\n--- Output ---\nCQ CQ CQ\n")
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rejected_ollama_responses_preserve_text_and_later_windows_continue() {
+    for (response, warning) in [
+        (r#"{"response":"TRUNCATED","done":true,"done_reason":"length"}"#, "risposta Ollama incompleta"),
+        (r#"{"response":"REST哈达？ハーマY","done":true,"done_reason":"stop"}"#, "correzione Ollama non valida"),
+        (r#"{"response":"","done":true,"done_reason":"stop"}"#, "correzione Ollama non valida"),
+        (r#"{"done":true,"done_reason":"stop"}"#, "correzione Ollama non valida"),
+        ("{invalid json", "correzione Ollama non valida"),
+    ] {
+        assert_rejected_response_recovers(response, warning);
+    }
+}
+
+fn assert_rejected_response_recovers(first_response: &'static str, warning: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut count = 0;
+        while count < 3 && std::time::Instant::now() < deadline {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            let (path, body) = read_request(&mut stream);
+            if path.starts_with("POST /api/show ") {
+                respond_model_exists(&mut stream);
+                continue;
+            }
+            assert!(path.starts_with("POST /api/generate "));
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let response = if count == 0 {
+                first_response.to_owned()
+            } else {
+                serde_json::json!({"response": request["prompt"], "done": true, "done_reason": "stop"})
+                    .to_string()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+            count += 1;
+        }
+        count
+    });
+    let mut input = Vec::new();
+    for _ in 0..8 {
+        input.extend(audio(8000, 20.0));
+    }
+    let output = run_with_input(
+        &["--stdin", "--ollama", "--ollama-port", &port.to_string()],
+        &input,
+    );
+    assert_eq!(server.join().unwrap(), 3);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), vec!["SOS SOS"; 8].join(" "));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(warning));
+}
+
+#[test]
+fn debug_log_requires_ollama_and_a_writable_path() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(["--ollama-debug", "unused.log"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--ollama-debug richiede --ollama"));
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args([
+            "--ollama",
+            "--ollama-debug",
+            "/nonexistent-cwvista-dir/debug.log",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("impossibile aprire il log Ollama"));
+}
+

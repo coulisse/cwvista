@@ -1,0 +1,1473 @@
+mod callsign;
+mod correction;
+mod decoder;
+mod terminal;
+mod transmit;
+mod tuning;
+
+use correction::{Corrector, Job, Phase, Reply, Status};
+use decoder::{Decoded, Decoder, Detector};
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "\
+cwvista - decodifica Morse da audio continuo
+
+Uso: cwvista [opzioni]
+  --device NOME         dispositivo ALSA per arecord (default: default)
+  --output-device NOME  dispositivo ALSA per aplay (default: default)
+  --stdin               legge PCM grezzo da stdin invece di arecord
+  --rate HZ             campionamento 8000..192000 Hz (default: 8000)
+  --frequency HZ        tono CW 100..rate/4 Hz (default: 600)
+  --threshold N         soglia minima 0.0001..1 (default: 0.01)
+  --wpm N               velocita iniziale 5..60 (default: 20)
+  --status              mostra frequenza, filtro, livello e WPM
+  --callsigns           riconosce nominativi e dati DXCC con database CTY
+  --ollama              corregge il testo con Ollama locale
+  --ollama-model M      modello Ollama (default: qwen2.5:0.5b)
+  --ollama-port N       porta locale Ollama 1..65535 (default: 11434)
+  --ollama-prompt FILE  prompt di sistema (default: ./ollama-prompt.md)
+  --ollama-debug FILE   registra richieste e risposte; richiede --ollama
+  -h, --help            mostra questo aiuto
+
+Audio: mono, PCM firmato 16 bit little-endian. Il testo decodificato va su stdout.
+Durante la cattura interattiva: scrivere e premere Invio per trasmettere CW;
+frecce sinistra/destra +/-10 Hz, su/giu +/-50 Hz; Ctrl+N attiva/disattiva NR.
+La trasmissione usa l'ultimo WPM ricevuto, o --wpm prima della ricezione.
+--callsigns richiede curl e un terminale condiviso per stdout e stderr.
+Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; finestre sovrapposte
+di 25..40 caratteri, oppure blocchi brevi dopo 2 secondi di inattivita.
+";
+
+struct Config {
+    device: String,
+    output_device: String,
+    stdin: bool,
+    rate: u32,
+    frequency: f64,
+    threshold: f64,
+    wpm: f64,
+    status: bool,
+    callsigns: bool,
+    ollama: bool,
+    ollama_model: String,
+    ollama_port: u16,
+    ollama_prompt: PathBuf,
+    ollama_debug: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Option<Config>, String> {
+    let mut config = Config {
+        device: "default".into(),
+        output_device: "default".into(),
+        stdin: false,
+        rate: 8000,
+        frequency: 600.0,
+        threshold: 0.01,
+        wpm: 20.0,
+        status: false,
+        callsigns: false,
+        ollama: false,
+        ollama_model: "qwen2.5:0.5b".into(),
+        ollama_port: 11434,
+        ollama_prompt: PathBuf::from("ollama-prompt.md"),
+        ollama_debug: None,
+    };
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--stdin" => config.stdin = true,
+            "--status" => config.status = true,
+            "--callsigns" => config.callsigns = true,
+            "--ollama" => config.ollama = true,
+            "--device" | "--output-device" | "--rate" | "--frequency" | "--threshold" | "--wpm"
+            | "--ollama-model" | "--ollama-port" | "--ollama-prompt" | "--ollama-debug" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{arg}: valore mancante"))?;
+                match arg.as_str() {
+                    "--device" => config.device = value,
+                    "--output-device" => config.output_device = value,
+                    "--ollama-model" => config.ollama_model = value,
+                    "--ollama-prompt" => config.ollama_prompt = value.into(),
+                    "--ollama-debug" => config.ollama_debug = Some(value.into()),
+                    "--ollama-port" => {
+                        config.ollama_port = value
+                            .parse()
+                            .map_err(|_| format!("{arg}: valore non valido"))?
+                    }
+                    "--rate" => {
+                        config.rate = value
+                            .parse()
+                            .map_err(|_| format!("{arg}: valore non valido"))?
+                    }
+                    "--frequency" => {
+                        config.frequency = value
+                            .parse()
+                            .map_err(|_| format!("{arg}: valore non valido"))?
+                    }
+                    "--threshold" => {
+                        config.threshold = value
+                            .parse()
+                            .map_err(|_| format!("{arg}: valore non valido"))?
+                    }
+                    "--wpm" => {
+                        config.wpm = value
+                            .parse()
+                            .map_err(|_| format!("{arg}: valore non valido"))?
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Err(format!("opzione sconosciuta: {arg}")),
+        }
+    }
+    // At least four samples per cycle and sufficient time resolution for CW.
+    if !(8000..=192000).contains(&config.rate) {
+        return Err("--rate deve essere tra 8000 e 192000 Hz".into());
+    }
+    if !config.frequency.is_finite()
+        || !(100.0..=config.rate as f64 / 4.0).contains(&config.frequency)
+    {
+        return Err(
+            "--frequency deve essere tra 100 Hz e un quarto della frequenza di campionamento"
+                .into(),
+        );
+    }
+    if !config.threshold.is_finite() || !(0.0001..=1.0).contains(&config.threshold) {
+        return Err("--threshold deve essere tra 0.0001 e 1".into());
+    }
+    if !config.wpm.is_finite() || !(5.0..=60.0).contains(&config.wpm) {
+        return Err("--wpm deve essere tra 5 e 60".into());
+    }
+    if config.device.is_empty() {
+        return Err("--device non puo essere vuoto".into());
+    }
+    if config.output_device.is_empty() {
+        return Err("--output-device non puo essere vuoto".into());
+    }
+    if config.ollama_model.is_empty() || config.ollama_port == 0 {
+        return Err("modello o porta Ollama non validi".into());
+    }
+    if config.ollama_debug.is_some() && !config.ollama {
+        return Err("--ollama-debug richiede --ollama".into());
+    }
+    Ok(Some(config))
+}
+
+enum OutputEvent {
+    Received(Decoded),
+    Pause,
+    Boundary(mpsc::Sender<()>),
+    TransmitStart,
+    Transmitted(char),
+    TransmitEnd,
+}
+
+struct Transmission {
+    requests: Receiver<String>,
+    busy: Arc<AtomicBool>,
+    wpm: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+fn decode_audio(
+    mut input: impl Read,
+    config: &Config,
+    decoded: &SyncSender<OutputEvent>,
+    levels: &SyncSender<f64>,
+    stop: &AtomicBool,
+    controls: (&AtomicU64, &AtomicBool),
+    transmission: Option<Transmission>,
+) -> io::Result<()> {
+    let (frequency, noise_filter) = controls;
+    let block_size = (config.rate as usize * 8) / 1000;
+    let mut detector = Detector::new(config.rate, config.frequency, config.threshold, block_size);
+    let mut decoder = Decoder::new(config.wpm);
+    let mut bytes = vec![0u8; block_size * 2];
+    let mut samples = vec![0i16; block_size];
+    let mut samples_read = 0u64;
+    let mut last_tone_sample = 0u64;
+    let mut received_since_pause = false;
+    let mut current_frequency = config.frequency;
+    let mut transmitter: Option<thread::JoinHandle<io::Result<()>>> = None;
+    'audio: loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut count = 0;
+        while count < bytes.len() {
+            match input.read(&mut bytes[count..]) {
+                Ok(0) => break,
+                Ok(n) => count += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            if stop.load(Ordering::Relaxed) {
+                break 'audio;
+            }
+        }
+        if count % 2 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PCM incompleto: ultimo campione troncato",
+            ));
+        }
+        if count == 0 {
+            break;
+        }
+        if let Some(tx) = &transmission {
+            if transmitter
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+            {
+                transmitter
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| io::Error::other("thread trasmissione interrotto"))??;
+                tx.busy.store(false, Ordering::SeqCst);
+                detector =
+                    Detector::new(config.rate, current_frequency, config.threshold, block_size);
+                decoder = Decoder::new(f64::from(tx.wpm.load(Ordering::Relaxed)).max(1.0));
+                samples_read = 0;
+                last_tone_sample = 0;
+                received_since_pause = false;
+                continue;
+            }
+            if transmitter.is_some() {
+                continue;
+            }
+            if let Ok(text) = tx.requests.try_recv() {
+                for item in decoder.finish(samples_read as f64 / config.rate as f64) {
+                    decoded
+                        .send(OutputEvent::Received(item))
+                        .map_err(|_| io::Error::other("thread output terminato"))?;
+                }
+                let events = decoded.clone();
+                let stop = Arc::clone(&tx.stop);
+                let wpm = Arc::clone(&tx.wpm);
+                let freq = f64::from_bits(frequency.load(Ordering::Relaxed));
+                let rate = config.rate;
+                let device = config.output_device.clone();
+                transmitter = Some(thread::spawn(move || {
+                    let (ack_tx, ack_rx) = mpsc::channel();
+                    events
+                        .send(OutputEvent::Boundary(ack_tx))
+                        .map_err(|_| io::Error::other("thread output terminato"))?;
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        match ack_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(()) => break,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                return Err(io::Error::other("thread output terminato"))
+                            }
+                        }
+                    }
+                    events
+                        .send(OutputEvent::TransmitStart)
+                        .map_err(|_| io::Error::other("thread output terminato"))?;
+                    transmit::transmit(
+                        &text,
+                        freq,
+                        wpm.load(Ordering::Relaxed),
+                        rate,
+                        &device,
+                        &stop,
+                        |c| {
+                            events
+                                .send(OutputEvent::Transmitted(c))
+                                .map_err(|_| io::Error::other("thread output terminato"))
+                        },
+                    )?;
+                    events
+                        .send(OutputEvent::TransmitEnd)
+                        .map_err(|_| io::Error::other("thread output terminato"))
+                }));
+                continue;
+            }
+        }
+        bytes[count..].fill(0);
+        for (sample, pair) in samples.iter_mut().zip(bytes.chunks_exact(2)) {
+            *sample = i16::from_le_bytes([pair[0], pair[1]]);
+        }
+        samples_read += (count / 2) as u64;
+        let target = f64::from_bits(frequency.load(Ordering::Relaxed));
+        if target != current_frequency {
+            detector.set_frequency(target);
+            current_frequency = target;
+        }
+        detector.set_noise_filter(noise_filter.load(Ordering::Relaxed));
+        let (magnitude, tone) = detector.process(&samples);
+        if tone {
+            last_tone_sample = samples_read;
+        }
+        match levels.try_send(magnitude) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::other("thread livello terminato"))
+            }
+        }
+        for item in decoder.update(tone, samples_read as f64 / config.rate as f64) {
+            received_since_pause = true;
+            decoded
+                .send(OutputEvent::Received(item))
+                .map_err(|_| io::Error::other("thread output terminato"))?;
+        }
+        if !tone
+            && received_since_pause
+            && samples_read.saturating_sub(last_tone_sample) >= u64::from(config.rate) * 2
+        {
+            decoded
+                .send(OutputEvent::Pause)
+                .map_err(|_| io::Error::other("thread output terminato"))?;
+            received_since_pause = false;
+        }
+        if count < bytes.len() {
+            break;
+        }
+    }
+    if let Some(worker) = transmitter {
+        if let Some(tx) = &transmission {
+            tx.stop.store(true, Ordering::Relaxed);
+        }
+        let result = worker
+            .join()
+            .map_err(|_| io::Error::other("thread trasmissione interrotto"))?;
+        if let Err(error) = result {
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        return Ok(());
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    for item in decoder.finish(samples_read as f64 / config.rate as f64) {
+        decoded
+            .send(OutputEvent::Received(item))
+            .map_err(|_| io::Error::other("thread output terminato"))?;
+    }
+    Ok(())
+}
+
+struct StoppableReader<'a, R> {
+    input: R,
+    stop: &'a AtomicBool,
+}
+
+impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut descriptor = libc::pollfd {
+            fd: self.input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            let result = unsafe { libc::poll(&mut descriptor, 1, 100) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(io::Error::other("descrittore audio non valido"));
+            }
+            if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                return self.input.read(bytes);
+            }
+        }
+    }
+}
+
+fn capture(
+    config: Config,
+    decoded: SyncSender<OutputEvent>,
+    levels: SyncSender<f64>,
+    stop: Arc<AtomicBool>,
+    frequency: Arc<AtomicU64>,
+    noise_filter: Arc<AtomicBool>,
+    transmission: Option<Transmission>,
+) -> io::Result<()> {
+    if config.stdin {
+        return decode_audio(
+            StoppableReader {
+                input: io::stdin().lock(),
+                stop: &stop,
+            },
+            &config,
+            &decoded,
+            &levels,
+            &stop,
+            (&frequency, &noise_filter),
+            transmission,
+        );
+    }
+    let mut child = Command::new("arecord")
+        .args([
+            "-q",
+            "-D",
+            &config.device,
+            "-t",
+            "raw",
+            "-f",
+            "S16_LE",
+            "-c",
+            "1",
+            "-r",
+        ])
+        .arg(config.rate.to_string())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("impossibile avviare arecord: {e}")))?;
+    let result = decode_audio(
+        StoppableReader {
+            input: child.stdout.take().expect("stdout configurato"),
+            stop: &stop,
+        },
+        &config,
+        &decoded,
+        &levels,
+        &stop,
+        (&frequency, &noise_filter),
+        transmission,
+    );
+    if result.is_err() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if (result.is_err() || stop.load(Ordering::Relaxed)) && child.try_wait()?.is_none() {
+        if let Err(error) = child.kill() {
+            if child.try_wait()?.is_none() {
+                return Err(error);
+            }
+        }
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() && !stop.load(Ordering::Relaxed) {
+        return Err(io::Error::other(format!("arecord terminato con {status}")));
+    }
+    Ok(())
+}
+
+type DisplayHandle = Arc<Mutex<terminal::Display>>;
+
+fn write_character(
+    item: Decoded,
+    display: &Option<DisplayHandle>,
+    wpm: &AtomicU32,
+) -> io::Result<()> {
+    if let Some(display) = display {
+        display
+            .lock()
+            .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            .character(item.character, item.wpm)?;
+    } else {
+        let stdout = io::stdout();
+        let mut stdout = stdout.lock();
+        write!(stdout, "{}", item.character)?;
+        stdout.flush()?;
+    }
+    wpm.store(item.wpm, Ordering::Relaxed);
+    Ok(())
+}
+
+fn apply_reply(reply: Reply, display: &Option<DisplayHandle>) -> io::Result<()> {
+    if let Some(display) = display {
+        let mut display = display
+            .lock()
+            .map_err(|_| io::Error::other("blocco output danneggiato"))?;
+        if reply.warning.is_some() {
+            display.uncorrected(reply.start, reply.end)
+        } else {
+            display.replace(reply.start, reply.end, &reply.text)
+        }
+    } else {
+        let stdout = io::stdout();
+        let mut stdout = stdout.lock();
+        write!(stdout, "{}", reply.text)?;
+        stdout.flush()
+    }
+}
+
+fn transmit_event(event: OutputEvent, display: &Option<DisplayHandle>) -> io::Result<()> {
+    let display = display
+        .as_ref()
+        .ok_or_else(|| io::Error::other("terminale TX non disponibile"))?;
+    let mut display = display
+        .lock()
+        .map_err(|_| io::Error::other("blocco output danneggiato"))?;
+    match event {
+        OutputEvent::TransmitStart => display.transmit_start(),
+        OutputEvent::Transmitted(character) => display.transmitted(character),
+        OutputEvent::TransmitEnd => display.transmit_end(),
+        _ => unreachable!(),
+    }
+}
+
+fn submit(
+    jobs: &SyncSender<Job>,
+    text: &mut String,
+    start: &mut u64,
+    previous: &mut String,
+    flush: bool,
+    display: &Option<DisplayHandle>,
+) -> io::Result<bool> {
+    let Some((window_chars, commit_chars)) = window_bounds(text, flush) else {
+        return Ok(false);
+    };
+    let window: String = text.chars().take(window_chars).collect();
+    let is_request = !window.trim().is_empty();
+    let context: String = if flush && is_request {
+        let chars: Vec<char> = previous.chars().collect();
+        let mut start = chars
+            .len()
+            .saturating_sub(40usize.saturating_sub(window_chars));
+        if start > 0 && !chars[start - 1].is_whitespace() {
+            start = chars[start..]
+                .iter()
+                .position(|character| character.is_whitespace())
+                .map_or(chars.len(), |offset| start + offset + 1);
+        }
+        chars[start..].iter().collect()
+    } else {
+        String::new()
+    };
+    let end = *start + commit_chars as u64;
+    let window_end = *start + window_chars as u64;
+    let job = Job {
+        start: *start,
+        end,
+        text: format!("{context}{window}"),
+        context_chars: context.chars().count(),
+        commit_chars,
+    };
+    jobs.try_send(job).map_err(|error| match error {
+        TrySendError::Full(_) => io::Error::other("Ollama troppo lento: coda correzioni piena"),
+        TrySendError::Disconnected(_) => io::Error::other("thread Ollama terminato"),
+    })?;
+    if is_request {
+        if let Some(display) = display {
+            display
+                .lock()
+                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                .pending(*start, window_end)?;
+        }
+    }
+    let byte_end = text
+        .char_indices()
+        .nth(commit_chars)
+        .map_or(text.len(), |(index, _)| index);
+    if flush {
+        previous.clear();
+    } else {
+        *previous = window.chars().take(commit_chars).collect();
+    }
+    text.drain(..byte_end);
+    *start = end;
+    Ok(true)
+}
+
+fn window_bounds(text: &str, flush: bool) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    if flush {
+        return Some((chars.len(), chars.len()));
+    }
+    if chars.len() < 32 {
+        return None;
+    }
+    let limit = chars.len().min(40);
+    let window_end = (25..=limit)
+        .rev()
+        .find(|&end| {
+            chars[end - 1].is_whitespace()
+                && chars[..end]
+                    .iter()
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .count()
+                    >= 25
+        })
+        .or_else(|| (limit == 40).then_some(40))?;
+    let midpoint = window_end / 2;
+    let commit = (window_end / 4..=midpoint)
+        .rev()
+        .find(|&end| chars[end - 1].is_whitespace())
+        .unwrap_or(midpoint);
+    Some((window_end, commit))
+}
+
+fn report_ollama_status(
+    status: Status,
+    display: &Option<DisplayHandle>,
+    log_status: bool,
+) -> io::Result<()> {
+    if let Some(display) = display {
+        display
+            .lock()
+            .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            .ollama_status(status)
+    } else if status.phase == Phase::Incomplete {
+        writeln!(
+            io::stderr().lock(),
+            "cwvista: risposta Ollama incompleta; testo originale conservato"
+        )
+    } else if status.phase == Phase::Invalid {
+        writeln!(
+            io::stderr().lock(),
+            "cwvista: correzione Ollama non valida; testo originale conservato"
+        )
+    } else if log_status && status.phase == Phase::Working {
+        writeln!(io::stderr().lock(), "\u{1f9e0}")
+    } else {
+        Ok(())
+    }
+}
+
+fn refresh_brain(display: &Option<DisplayHandle>) -> io::Result<bool> {
+    if let Some(display) = display {
+        display
+            .lock()
+            .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            .refresh_brain()
+    } else {
+        Ok(false)
+    }
+}
+
+fn correcting_output(
+    decoded: Receiver<OutputEvent>,
+    display: Option<DisplayHandle>,
+    wpm: Arc<AtomicU32>,
+    mut corrector: Corrector,
+    log_status: bool,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let (jobs, job_rx) = mpsc::sync_channel::<Job>(8);
+    let (reply_tx, replies) = mpsc::channel::<io::Result<Reply>>();
+    let worker_display = display.clone();
+    let worker = thread::spawn(move || {
+        let mut status = Status::new();
+        if let Err(error) = report_ollama_status(status, &worker_display, log_status) {
+            let _ = reply_tx.send(Err(error));
+            return;
+        }
+        for job in job_rx {
+            let is_request = !job.text.trim().is_empty();
+            if is_request {
+                status.phase = Phase::Working;
+                if let Err(error) = report_ollama_status(status, &worker_display, log_status) {
+                    let _ = reply_tx.send(Err(error));
+                    break;
+                }
+            }
+            let mut reply = corrector.correct(job);
+            if is_request {
+                match &reply {
+                    Ok(reply) => {
+                        status.phase = match reply.warning {
+                            Some(correction::ResponseWarning::Incomplete) => Phase::Incomplete,
+                            Some(correction::ResponseWarning::Invalid) => Phase::Invalid,
+                            None => Phase::Ready,
+                        };
+                    }
+                    Err(_) => status.phase = Phase::Error,
+                }
+                if let Err(error) = report_ollama_status(status, &worker_display, log_status) {
+                    reply = Err(error);
+                }
+            }
+            let failed = reply.is_err();
+            if reply_tx.send(reply).is_err() || failed {
+                break;
+            }
+        }
+    });
+    let mut buffer = String::new();
+    let mut start = 0;
+    let mut previous = String::new();
+    let mut pending = 0usize;
+    let mut last_character = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        refresh_brain(&display)?;
+        while let Ok(reply) = replies.try_recv() {
+            let reply = reply?;
+            pending -= 1;
+            apply_reply(reply, &display)?;
+        }
+        match decoded.recv_timeout(Duration::from_millis(100)) {
+            Ok(OutputEvent::Received(item)) => {
+                if display.is_some() {
+                    write_character(
+                        Decoded {
+                            character: item.character,
+                            wpm: item.wpm,
+                        },
+                        &display,
+                        &wpm,
+                    )?;
+                } else {
+                    wpm.store(item.wpm, Ordering::Relaxed);
+                }
+                buffer.push(item.character);
+                last_character = Instant::now();
+                while submit(
+                    &jobs,
+                    &mut buffer,
+                    &mut start,
+                    &mut previous,
+                    false,
+                    &display,
+                )? {
+                    pending += 1;
+                }
+            }
+            Ok(OutputEvent::Boundary(ack)) => {
+                pending += usize::from(submit(
+                    &jobs,
+                    &mut buffer,
+                    &mut start,
+                    &mut previous,
+                    true,
+                    &display,
+                )?);
+                while pending > 0 {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    match replies.recv_timeout(Duration::from_millis(100)) {
+                        Ok(reply) => {
+                            apply_reply(reply?, &display)?;
+                            pending -= 1;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            return Err(io::Error::other("thread Ollama terminato"))
+                        }
+                    }
+                }
+                previous.clear();
+                ack.send(())
+                    .map_err(|_| io::Error::other("thread trasmissione terminato"))?;
+            }
+            Ok(OutputEvent::Pause) => {
+                pending += usize::from(submit(
+                    &jobs,
+                    &mut buffer,
+                    &mut start,
+                    &mut previous,
+                    true,
+                    &display,
+                )?);
+                if let Some(display) = &display {
+                    display
+                        .lock()
+                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                        .receive_pause()?;
+                }
+            }
+            Ok(event) => transmit_event(event, &display)?,
+            Err(RecvTimeoutError::Timeout) => {
+                if last_character.elapsed() >= Duration::from_secs(2) {
+                    pending += usize::from(submit(
+                        &jobs,
+                        &mut buffer,
+                        &mut start,
+                        &mut previous,
+                        true,
+                        &display,
+                    )?);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                pending += usize::from(submit(
+                    &jobs,
+                    &mut buffer,
+                    &mut start,
+                    &mut previous,
+                    true,
+                    &display,
+                )?);
+                break;
+            }
+        }
+    }
+    drop(jobs);
+    while pending > 0 {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match replies.recv_timeout(Duration::from_millis(100)) {
+            Ok(reply) => {
+                apply_reply(reply?, &display)?;
+                pending -= 1;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("thread Ollama terminato"));
+            }
+        }
+    }
+    worker
+        .join()
+        .map_err(|_| io::Error::other("thread Ollama interrotto"))?;
+    while !stop.load(Ordering::Relaxed) && refresh_brain(&display)? {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn run(config: Config) -> io::Result<()> {
+    let status = config.status;
+    let ollama = config.ollama;
+    let model = config.ollama_model.clone();
+    let port = config.ollama_port;
+    let prompt = if ollama {
+        let prompt = std::fs::read_to_string(&config.ollama_prompt).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "impossibile leggere il prompt {}: {error}",
+                    config.ollama_prompt.display()
+                ),
+            )
+        })?;
+        if prompt.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "il prompt Ollama e vuoto",
+            ));
+        }
+        Some(prompt)
+    } else {
+        None
+    };
+    let debug_log = config
+        .ollama_debug
+        .as_ref()
+        .map(|path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "impossibile aprire il log Ollama {}: {error}",
+                            path.display()
+                        ),
+                    )
+                })
+        })
+        .transpose()?;
+    let corrector = if let Some(prompt) = prompt {
+        let mut corrector = Corrector::new(port, model, prompt, debug_log);
+        corrector.verify_model()?;
+        Some(corrector)
+    } else {
+        None
+    };
+    let (decoded_tx, decoded_rx) = mpsc::sync_channel::<OutputEvent>(128);
+    let (level_tx, level_rx) = mpsc::sync_channel::<f64>(32);
+    let wpm = Arc::new(AtomicU32::new(config.wpm.round() as u32));
+    let output_wpm = Arc::clone(&wpm);
+    let interactive = !config.stdin && io::stdin().is_terminal() && terminal::shared_terminal();
+    let display = if (status || ollama || config.callsigns || interactive)
+        && terminal::shared_terminal()
+    {
+        let mut display = terminal::Display::new(ollama, config.frequency);
+        if config.callsigns {
+            display.enable_callsigns();
+        }
+        Some(Arc::new(Mutex::new(display)))
+    } else {
+        if config.callsigns {
+            eprintln!("cwvista: --callsigns richiede stdout e stderr sullo stesso terminale; riconoscimento disattivato");
+        }
+        None
+    };
+    let output_display = display.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let output_stop = Arc::clone(&stop);
+    let frequency = Arc::new(AtomicU64::new(config.frequency.to_bits()));
+    let noise_filter = Arc::new(AtomicBool::new(false));
+    let keyboard_done = Arc::new(AtomicBool::new(false));
+    let (transmit_tx, transmit_rx) = mpsc::sync_channel::<String>(1);
+    let transmit_busy = Arc::new(AtomicBool::new(false));
+    let mut signal_guard = None;
+    let keyboard = if interactive {
+        let guard = tuning::SignalGuard::register(Arc::clone(&stop))?;
+        let keyboard = tuning::Keyboard::open()?;
+        if keyboard.is_some() {
+            signal_guard = Some(guard);
+        }
+        keyboard
+    } else {
+        None
+    };
+    if keyboard.is_some() {
+        if let Some(display) = &display {
+            display
+                .lock()
+                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                .enable_input();
+        }
+    }
+    let callsign_thread = if config.callsigns {
+        display.as_ref().map(|display| {
+            let display = Arc::clone(display);
+            callsign::start(Arc::clone(&keyboard_done), move |result| {
+                match display.lock() {
+                    Ok(mut display) => {
+                        if let Err(error) = display.callsign_database(result) {
+                            eprintln!("cwvista: errore visualizzazione CTY: {error}");
+                        }
+                    }
+                    Err(_) => eprintln!("cwvista: blocco output CTY danneggiato"),
+                }
+            })
+        })
+    } else {
+        None
+    };
+    let keyboard_thread = keyboard.map(|mut keyboard| {
+        let frequency = Arc::clone(&frequency);
+        let noise_filter = Arc::clone(&noise_filter);
+        let done = Arc::clone(&keyboard_done);
+        let stop = Arc::clone(&stop);
+        let display = display.clone();
+        let busy = Arc::clone(&transmit_busy);
+        let transmit_tx = transmit_tx.clone();
+        let max_frequency = config.rate as f64 / 4.0;
+        thread::spawn(move || -> io::Result<()> {
+            let result = (|| {
+                let mut input = String::new();
+                if let Some(display) = &display {
+                    display
+                        .lock()
+                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                        .input(&input, None)?;
+                }
+                while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                    for key in keyboard.read_keys()? {
+                        match key {
+                            tuning::Key::Tune(delta) => {
+                                let current = f64::from_bits(frequency.load(Ordering::Relaxed));
+                                let next = tuning::adjust_frequency(current, delta, max_frequency);
+                                if next != current {
+                                    frequency.store(next.to_bits(), Ordering::Relaxed);
+                                    if let Some(display) = &display {
+                                        display
+                                            .lock()
+                                            .map_err(|_| {
+                                                io::Error::other("blocco output danneggiato")
+                                            })?
+                                            .frequency(next)?;
+                                    } else {
+                                        writeln!(io::stderr().lock(), "\nFrequenza: {next} Hz")?;
+                                    }
+                                }
+                            }
+                            tuning::Key::ToggleNoise => {
+                                let enabled = !noise_filter.load(Ordering::Relaxed);
+                                noise_filter.store(enabled, Ordering::Relaxed);
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .noise_filter(enabled)?;
+                                } else {
+                                    writeln!(
+                                        io::stderr().lock(),
+                                        "\nFiltro anti-fruscio: {}",
+                                        if enabled { "ON" } else { "OFF" }
+                                    )?;
+                                }
+                            }
+                            tuning::Key::Character(character) => {
+                                let error = if input.len() < 512 {
+                                    input.push(character);
+                                    None
+                                } else {
+                                    Some("Massimo 512 caratteri".into())
+                                };
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(&input, error)?;
+                                }
+                            }
+                            tuning::Key::InvalidInput => {
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(
+                                            &input,
+                                            Some("Usare solo caratteri Morse ASCII".into()),
+                                        )?;
+                                }
+                            }
+                            tuning::Key::Backspace => {
+                                input.pop();
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(&input, None)?;
+                                }
+                            }
+                            tuning::Key::Enter => {
+                                let error = match transmit::normalize(&input) {
+                                    Err(error) => Some(error),
+                                    Ok(text) => {
+                                        if busy
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_err()
+                                        {
+                                            Some("Trasmissione gia in corso".into())
+                                        } else {
+                                            if transmit_tx.send(text).is_err() {
+                                                return Err(io::Error::other(
+                                                    "thread decoder terminato",
+                                                ));
+                                            }
+                                            input.clear();
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(&input, error)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            let restore = keyboard.restore();
+            if result.is_err() || restore.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            result.and(restore)
+        })
+    });
+
+    let output = thread::spawn(move || -> io::Result<()> {
+        let finish_display = output_display.clone();
+        let result = if let Some(corrector) = corrector {
+            correcting_output(
+                decoded_rx,
+                output_display,
+                output_wpm,
+                corrector,
+                status,
+                Arc::clone(&output_stop),
+            )
+        } else {
+            for event in decoded_rx {
+                let result = match event {
+                    OutputEvent::Received(item) => {
+                        write_character(item, &output_display, &output_wpm)
+                    }
+                    OutputEvent::Pause => {
+                        if let Some(display) = &output_display {
+                            display
+                                .lock()
+                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                .receive_pause()
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    OutputEvent::Boundary(ack) => ack
+                        .send(())
+                        .map_err(|_| io::Error::other("thread trasmissione terminato")),
+                    event => transmit_event(event, &output_display),
+                };
+                if let Err(error) = result {
+                    output_stop.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        };
+        if result.is_err() {
+            output_stop.store(true, Ordering::Relaxed);
+        }
+        result?;
+        if let Some(display) = finish_display {
+            display
+                .lock()
+                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                .finish_callsign()?;
+        }
+        Ok(())
+    });
+    let meter_wpm = Arc::clone(&wpm);
+    let meter = thread::spawn(move || -> io::Result<()> {
+        let mut last_update = Instant::now() - Duration::from_secs(1);
+        let mut window_peak = 0.0_f64;
+        for level in level_rx {
+            window_peak = window_peak.max(level);
+            let interval = if display.is_some() { 100 } else { 250 };
+            if (status || display.is_some())
+                && last_update.elapsed() >= Duration::from_millis(interval)
+            {
+                if let Some(display) = &display {
+                    display
+                        .lock()
+                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                        .level(level, window_peak)?;
+                } else {
+                    let stderr = io::stderr();
+                    let mut stderr = stderr.lock();
+                    writeln!(
+                        stderr,
+                        "Livello: {level:.3}  WPM: {:3}",
+                        meter_wpm.load(Ordering::Relaxed)
+                    )?;
+                    stderr.flush()?;
+                }
+                last_update = Instant::now();
+                window_peak = 0.0;
+            }
+        }
+        Ok(())
+    });
+    let transmission = keyboard_thread.as_ref().map(|_| Transmission {
+        requests: transmit_rx,
+        busy: transmit_busy,
+        wpm: Arc::clone(&wpm),
+        stop: Arc::clone(&stop),
+    });
+    let processing = thread::spawn(move || {
+        capture(
+            config,
+            decoded_tx,
+            level_tx,
+            stop,
+            frequency,
+            noise_filter,
+            transmission,
+        )
+    });
+    let processing_result = processing
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("thread decoder interrotto")));
+    keyboard_done.store(true, Ordering::Relaxed);
+    if let Some(thread) = callsign_thread {
+        thread
+            .join()
+            .map_err(|_| io::Error::other("thread CTY interrotto"))?;
+    }
+    let keyboard_result = match keyboard_thread {
+        Some(thread) => thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("thread tastiera interrotto"))),
+        None => Ok(()),
+    };
+    drop(signal_guard);
+    let output_result = output
+        .join()
+        .map_err(|_| io::Error::other("thread output interrotto"))?;
+    let meter_result = meter
+        .join()
+        .map_err(|_| io::Error::other("thread livello interrotto"))?;
+    output_result?;
+    keyboard_result?;
+    processing_result?;
+    meter_result
+}
+
+fn main() {
+    let result = match parse_args() {
+        Ok(Some(config)) => run(config).map_err(|e| e.to_string()),
+        Ok(None) => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Err(e) => Err(format!("{e}\nUsare --help per le opzioni.")),
+    };
+    if let Err(error) = result {
+        eprintln!("cwvista: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    struct ToneStream {
+        block: usize,
+        frequency: Arc<AtomicU64>,
+        retune: bool,
+    }
+
+    fn config(wpm: f64) -> Config {
+        Config {
+            device: "default".into(),
+            output_device: "default".into(),
+            stdin: true,
+            rate: 8000,
+            frequency: 600.0,
+            threshold: 0.01,
+            wpm,
+            status: false,
+            callsigns: false,
+            ollama: false,
+            ollama_model: String::new(),
+            ollama_port: 11434,
+            ollama_prompt: PathBuf::new(),
+            ollama_debug: None,
+        }
+    }
+
+    #[test]
+    fn sliding_windows_overlap_and_flush_short_blocks() {
+        let mut buffer = String::new();
+        let mut start = 0;
+        let mut previous = String::new();
+        let (jobs, receiver) = mpsc::sync_channel(10);
+        let text = "CQ CQ DE S9A TEST CQ CQ DE S59A TEST CQ CQ DE S59A TEST";
+        for character in text.chars() {
+            buffer.push(character);
+            while submit(&jobs, &mut buffer, &mut start, &mut previous, false, &None).unwrap() {}
+        }
+        submit(&jobs, &mut buffer, &mut start, &mut previous, true, &None).unwrap();
+        drop(jobs);
+        let jobs: Vec<Job> = receiver.iter().collect();
+        assert!(jobs.len() >= 2);
+        for pair in jobs.windows(2) {
+            let first = &pair[0];
+            let second = &pair[1];
+            assert!((25..=40).contains(&first.text.chars().count()));
+            let overlap: String = first.text.chars().skip(first.commit_chars).collect();
+            assert!(!overlap.is_empty());
+            let second_uncommitted: String =
+                second.text.chars().skip(second.context_chars).collect();
+            assert!(second_uncommitted.starts_with(&overlap));
+            assert_eq!(first.end, second.start);
+        }
+        assert_eq!(
+            jobs.iter()
+                .flat_map(|job| {
+                    job.text
+                        .chars()
+                        .skip(job.context_chars)
+                        .take(job.commit_chars)
+                })
+                .collect::<String>(),
+            text
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn sliding_windows_bound_long_words_and_count_unicode_characters() {
+        assert_eq!(window_bounds(&"A".repeat(39), false), None);
+        assert_eq!(window_bounds(&"A".repeat(40), false), Some((40, 20)));
+        assert_eq!(window_bounds("CQ", true), Some((2, 2)));
+        assert_eq!(window_bounds(&"é".repeat(40), false), Some((40, 20)));
+        assert_eq!(window_bounds("", true), None);
+    }
+
+    impl Read for ToneStream {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.block == 165 {
+                return Ok(0);
+            }
+            if self.retune && self.block == 80 {
+                self.frequency.store(1200.0f64.to_bits(), Ordering::Relaxed);
+            }
+            for (index, pair) in bytes.chunks_exact_mut(2).enumerate() {
+                let sample = if (80..105).contains(&self.block) {
+                    let position = self.block * 64 + index;
+                    (12000.0 * (2.0 * PI * 1200.0 * position as f64 / 8000.0).sin()) as i16
+                } else {
+                    0
+                };
+                pair.copy_from_slice(&sample.to_le_bytes());
+            }
+            self.block += 1;
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn silence_creates_one_pause_after_two_seconds_and_rearms() {
+        let config = config(20.0);
+        let mut audio = Vec::new();
+        let mut segment = |tone: bool, milliseconds: usize| {
+            let count = config.rate as usize * milliseconds / 1000;
+            for _ in 0..count {
+                let sample = if tone {
+                    (12000.0 * (2.0 * PI * 600.0 * (audio.len() / 2) as f64
+                        / f64::from(config.rate))
+                    .sin()) as i16
+                } else {
+                    0
+                };
+                audio.extend_from_slice(&sample.to_le_bytes());
+            }
+        };
+        segment(true, 64);
+        segment(false, 1800);
+        segment(true, 64);
+        segment(false, 4000);
+        segment(true, 64);
+        segment(false, 2100);
+        let frequency = AtomicU64::new(config.frequency.to_bits());
+        let (decoded_tx, decoded_rx) = mpsc::sync_channel(128);
+        let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
+        decode_audio(
+            io::Cursor::new(audio),
+            &config,
+            &decoded_tx,
+            &levels_tx,
+            &AtomicBool::new(false),
+            (&frequency, &AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        drop(decoded_tx);
+        let events: String = decoded_rx
+            .iter()
+            .map(|event| match event {
+                OutputEvent::Received(item) => item.character,
+                OutputEvent::Pause => '|',
+                _ => panic!("evento inatteso"),
+            })
+            .collect();
+        assert_eq!(events, "E E| E|");
+    }
+
+    #[test]
+    fn tuning_changes_the_frequency_used_for_audio_blocks() {
+        for retune in [false, true] {
+            let config = config(6.0);
+            let frequency = Arc::new(AtomicU64::new(config.frequency.to_bits()));
+            let source = ToneStream {
+                block: 0,
+                frequency: Arc::clone(&frequency),
+                retune,
+            };
+            let (decoded_tx, decoded_rx) = mpsc::sync_channel(10);
+            let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
+            decode_audio(
+                source,
+                &config,
+                &decoded_tx,
+                &levels_tx,
+                &AtomicBool::new(false),
+                (&frequency, &AtomicBool::new(false)),
+                None,
+            )
+            .unwrap();
+            drop(decoded_tx);
+            let result: String = decoded_rx
+                .iter()
+                .map(|item| match item {
+                    OutputEvent::Received(item) => item.character,
+                    _ => panic!("evento inatteso"),
+                })
+                .collect();
+            assert_eq!(result, if retune { "E" } else { "" });
+        }
+    }
+
+    #[test]
+    fn noise_filter_decodes_cw_in_broadband_hiss() {
+        let mut audio = Vec::new();
+        let mut seed = 0x1234_5678u32;
+        let mut segment = |tone: bool, units: usize| {
+            for _ in 0..480 * units {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 16) as i32 * 16_000 / 65_535 - 8_000;
+                let signal = if tone {
+                    10_000.0 * (2.0 * PI * 600.0 * (audio.len() / 2) as f64 / 8000.0).sin()
+                } else {
+                    0.0
+                };
+                audio.extend_from_slice(&((noise + signal as i32) as i16).to_le_bytes());
+            }
+        };
+        segment(false, 10);
+        for code in ["...", "---", "..."] {
+            for (index, symbol) in code.chars().enumerate() {
+                if index > 0 {
+                    segment(false, 1);
+                }
+                segment(true, if symbol == '.' { 1 } else { 3 });
+            }
+            segment(false, 3);
+        }
+        segment(false, 20);
+        let config = config(20.0);
+        let frequency = AtomicU64::new(config.frequency.to_bits());
+        let (decoded_tx, decoded_rx) = mpsc::sync_channel(128);
+        let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
+        decode_audio(
+            io::Cursor::new(audio),
+            &config,
+            &decoded_tx,
+            &levels_tx,
+            &AtomicBool::new(false),
+            (&frequency, &AtomicBool::new(true)),
+            None,
+        )
+        .unwrap();
+        drop(decoded_tx);
+        assert_eq!(
+            decoded_rx
+                .iter()
+                .map(|item| match item {
+                    OutputEvent::Received(item) => item.character,
+                    _ => panic!("evento inatteso"),
+                })
+                .collect::<String>(),
+            "SOS"
+        );
+    }
+}

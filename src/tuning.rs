@@ -1,0 +1,200 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+pub struct SignalGuard(Vec<signal_hook::SigId>);
+
+pub fn adjust_frequency(current: f64, delta: i32, maximum: f64) -> f64 {
+    (current + f64::from(delta)).clamp(100.0, maximum)
+}
+
+impl SignalGuard {
+    pub fn register(stop: Arc<AtomicBool>) -> io::Result<Self> {
+        let mut guard = Self(Vec::new());
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            guard
+                .0
+                .push(signal_hook::flag::register(signal, Arc::clone(&stop))?);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArrowParser {
+    state: u8,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Key {
+    Tune(i32),
+    ToggleNoise,
+    Character(char),
+    Backspace,
+    Enter,
+    InvalidInput,
+}
+
+impl ArrowParser {
+    fn feed(&mut self, byte: u8) -> Option<Key> {
+        match (self.state, byte) {
+            (_, 0x1b) => self.state = 1,
+            (1, b'[' | b'O') => self.state = 2,
+            (2, key) => {
+                self.state = 0;
+                return match key {
+                    b'C' => Some(Key::Tune(10)),
+                    b'D' => Some(Key::Tune(-10)),
+                    b'A' => Some(Key::Tune(50)),
+                    b'B' => Some(Key::Tune(-50)),
+                    _ => None,
+                };
+            }
+            (0, 0x0e) => return Some(Key::ToggleNoise),
+            (0, b'\r' | b'\n') => return Some(Key::Enter),
+            (0, 0x08 | 0x7f) => return Some(Key::Backspace),
+            (0, b' '..=b'~') => return Some(Key::Character(char::from(byte))),
+            (0, 0x80..=0xff) => return Some(Key::InvalidInput),
+            _ => self.state = 0,
+        }
+        None
+    }
+}
+
+pub struct Keyboard {
+    tty: File,
+    original: libc::termios,
+    restored: bool,
+    parser: ArrowParser,
+}
+
+impl Keyboard {
+    pub fn open() -> io::Result<Option<Self>> {
+        let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        let fd = tty.as_raw_fd();
+        // Only the foreground process group may change or read the terminal.
+        let foreground = unsafe { libc::tcgetpgrp(fd) };
+        if foreground == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if foreground != unsafe { libc::getpgrp() } {
+            return Ok(None);
+        }
+        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let original = unsafe { original.assume_init() };
+        let mut settings = original;
+        settings.c_iflag &= !(libc::IXON | libc::IXOFF);
+        settings.c_lflag &= !(libc::ICANON | libc::ECHO);
+        settings.c_cc[libc::VMIN] = 0;
+        settings.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self {
+            tty,
+            original,
+            restored: false,
+            parser: ArrowParser::default(),
+        }))
+    }
+
+    pub fn read_keys(&mut self) -> io::Result<Vec<Key>> {
+        let mut descriptor = libc::pollfd {
+            fd: self.tty.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok(Vec::new())
+            } else {
+                Err(error)
+            };
+        }
+        if descriptor.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+            return Err(io::Error::other("terminale della tastiera non disponibile"));
+        }
+        if ready == 0 || descriptor.revents & libc::POLLIN == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bytes = [0; 64];
+        let count = match self.tty.read(&mut bytes) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        Ok(bytes[..count]
+            .iter()
+            .filter_map(|&byte| self.parser.feed(byte))
+            .collect())
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        if !self.restored {
+            if unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.original) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.restored = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        if !self.restored {
+            // Best effort if unwinding prevents the normal, checked restoration.
+            unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.original) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_arrow_sequences_across_reads() {
+        let mut parser = ArrowParser::default();
+        let keys: Vec<_> = b"\x1b[C\x1b[D\x1bOA\x1b[BnN\x0e\r\x7f"
+            .iter()
+            .filter_map(|&byte| parser.feed(byte))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                Key::Tune(10),
+                Key::Tune(-10),
+                Key::Tune(50),
+                Key::Tune(-50),
+                Key::Character('n'),
+                Key::Character('N'),
+                Key::ToggleNoise,
+                Key::Enter,
+                Key::Backspace
+            ]
+        );
+    }
+
+    #[test]
+    fn tuning_stays_within_detector_limits() {
+        assert_eq!(adjust_frequency(100.0, -50, 2000.0), 100.0);
+        assert_eq!(adjust_frequency(1980.0, 50, 2000.0), 2000.0);
+    }
+}
