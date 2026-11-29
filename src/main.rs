@@ -676,6 +676,7 @@ fn report_ollama_status(
     status: Status,
     display: &Option<DisplayHandle>,
     log_status: bool,
+    error_detail: Option<&str>,
 ) -> io::Result<()> {
     if let Some(display) = display {
         display
@@ -692,21 +693,12 @@ fn report_ollama_status(
             io::stderr().lock(),
             "cwvista: correzione Ollama non valida; testo originale conservato"
         )
+    } else if let Some(error) = error_detail {
+        writeln!(io::stderr().lock(), "cwvista: {error}; testo originale conservato")
     } else if log_status && status.phase == Phase::Working {
-        writeln!(io::stderr().lock(), "\u{1f4a1}")
+        writeln!(io::stderr().lock(), "AI: elaborazione")
     } else {
         Ok(())
-    }
-}
-
-fn refresh_idea(display: &Option<DisplayHandle>) -> io::Result<bool> {
-    if let Some(display) = display {
-        display
-            .lock()
-            .map_err(|_| io::Error::other("blocco output danneggiato"))?
-            .refresh_idea()
-    } else {
-        Ok(false)
     }
 }
 
@@ -723,7 +715,7 @@ fn correcting_output(
     let worker_display = display.clone();
     let worker = thread::spawn(move || {
         let mut status = Status::new();
-        if let Err(error) = report_ollama_status(status, &worker_display, log_status) {
+        if let Err(error) = report_ollama_status(status, &worker_display, log_status, None) {
             let _ = reply_tx.send(Err(error));
             return;
         }
@@ -731,24 +723,31 @@ fn correcting_output(
             let is_request = !job.text.trim().is_empty();
             if is_request {
                 status.phase = Phase::Working;
-                if let Err(error) = report_ollama_status(status, &worker_display, log_status) {
+                if let Err(error) = report_ollama_status(status, &worker_display, log_status, None) {
                     let _ = reply_tx.send(Err(error));
                     break;
                 }
             }
             let mut reply = corrector.correct(job);
             if is_request {
+                let mut error_detail = None;
                 match &reply {
                     Ok(reply) => {
-                        status.phase = match reply.warning {
+                        status.phase = match reply.warning.as_ref() {
                             Some(correction::ResponseWarning::Incomplete) => Phase::Incomplete,
                             Some(correction::ResponseWarning::Invalid) => Phase::Invalid,
+                            Some(correction::ResponseWarning::Error(error)) => {
+                                error_detail = Some(error.as_str());
+                                Phase::Error
+                            }
                             None => Phase::Ready,
                         };
                     }
                     Err(_) => status.phase = Phase::Error,
                 }
-                if let Err(error) = report_ollama_status(status, &worker_display, log_status) {
+                if let Err(error) =
+                    report_ollama_status(status, &worker_display, log_status, error_detail)
+                {
                     reply = Err(error);
                 }
             }
@@ -767,7 +766,6 @@ fn correcting_output(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        refresh_idea(&display)?;
         while let Ok(reply) = replies.try_recv() {
             let reply = reply?;
             pending -= 1;
@@ -889,9 +887,6 @@ fn correcting_output(
     worker
         .join()
         .map_err(|_| io::Error::other("thread Ollama interrotto"))?;
-    while !stop.load(Ordering::Relaxed) && refresh_idea(&display)? {
-        thread::sleep(Duration::from_millis(100));
-    }
     Ok(())
 }
 

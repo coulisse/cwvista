@@ -8,9 +8,9 @@ use crate::correction::{Phase, Status};
 use unicode_width::UnicodeWidthChar;
 
 const HISTORY_LIMIT: usize = 100_000;
-const IDEA_HOLD: Duration = Duration::from_secs(2);
 const PEAK_HOLD: Duration = Duration::from_secs(2);
 const METER_WIDTH: usize = 16;
+const RADIO_METER_WIDTH: usize = 10;
 const METER_FALL_DB_PER_SECOND: f64 = 30.0;
 const METER_FLOOR: f64 = 0.001;
 const PEAK_STYLE: &str = "\x1b[1;95;48;5;237m";
@@ -33,10 +33,21 @@ fn format_radio_strength(strength: RadioStrength) -> String {
         RadioStrength::Measured(db) if db < -48 => "<S1".to_owned(),
         RadioStrength::Measured(db) if db < 0 => format!("S{}", 9 - (-db + 3) / 6),
         RadioStrength::Measured(0) => "S9".to_owned(),
-        RadioStrength::Measured(db) if db > 999 => "S9+999+".to_owned(),
+        RadioStrength::Measured(db) if db > 999 => ">+999".to_owned(),
+        RadioStrength::Measured(db) if db >= 100 => format!("+{db}"),
         RadioStrength::Measured(db) => format!("S9+{db}"),
     };
-    format!("{value:<7}")
+    format!("{value:<5}")
+}
+
+fn radio_meter(strength: RadioStrength) -> String {
+    match strength {
+        RadioStrength::Measured(db) => {
+            let filled = ((db.clamp(-54, 60) + 54) as usize * RADIO_METER_WIDTH + 113) / 114;
+            format!("{}{}", "█".repeat(filled), "░".repeat(RADIO_METER_WIDTH - filled))
+        }
+        RadioStrength::Unavailable | RadioStrength::Unsupported => "─".repeat(RADIO_METER_WIDTH),
+    }
 }
 
 pub fn format_radio_frequency(hz: u64) -> String {
@@ -92,7 +103,6 @@ pub struct Display {
     radio_strength: RadioStrength,
     receiving_tone: bool,
     ollama: Option<Status>,
-    idea_until: Option<Instant>,
     noise_filter: bool,
     callsigns_enabled: bool,
     mycallsign: Option<String>,
@@ -126,7 +136,6 @@ impl Display {
             radio_strength: RadioStrength::Unavailable,
             receiving_tone: false,
             ollama: ollama.then(Status::new),
-            idea_until: None,
             noise_filter: false,
             callsigns_enabled: false,
             mycallsign: None,
@@ -504,41 +513,12 @@ impl Display {
     }
 
     pub fn ollama_status(&mut self, status: Status) -> io::Result<()> {
-        self.update_ollama_status(status, Instant::now());
+        self.update_ollama_status(status);
         self.draw()
     }
 
-    fn update_ollama_status(&mut self, status: Status, now: Instant) {
-        self.idea_until = if status.phase == Phase::Ready
-            && self
-                .ollama
-                .is_some_and(|previous| previous.phase == Phase::Working)
-        {
-            Some(now + IDEA_HOLD)
-        } else {
-            None
-        };
+    fn update_ollama_status(&mut self, status: Status) {
         self.ollama = Some(status);
-    }
-
-    pub fn refresh_idea(&mut self) -> io::Result<bool> {
-        if let Some(until) = self.idea_until {
-            if Instant::now() < until {
-                return Ok(true);
-            }
-            self.idea_until = None;
-            self.draw()?;
-        }
-        Ok(false)
-    }
-
-    fn idea_visible(&self, now: Instant) -> bool {
-        self.ollama
-            .is_some_and(|status| matches!(
-                status.phase,
-                Phase::Working | Phase::Incomplete | Phase::Invalid | Phase::Error
-            ))
-            || self.idea_until.is_some_and(|until| now < until)
     }
 
     fn draw(&self) -> io::Result<()> {
@@ -575,33 +555,43 @@ impl Display {
         let height = rows
             .saturating_sub(1 + graph_rows + info_rows + separator_rows + input_rows)
             .max(1);
-        let idea = self.idea_visible(Instant::now()) && width >= 3;
-        let warning = self.ollama.is_some_and(|status| {
-            matches!(status.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
-        });
-        let status_limit = width;
+        let ai = self.ollama.filter(|_| width >= 5);
+        let ai_width = if ai.is_some() { 5 } else { 0 };
+        let status_limit = width.saturating_sub(ai_width);
         write!(output, "\x1b[H\x1b[2J")?;
         if columns < 60 || (columns < 75 && self.mycallsign.is_some()) {
-            let status = format!(
+            let radio = self.radio_frequency
+                .map(|value| format!(
+                    "RF: {} S. {}",
+                    value.map(format_radio_frequency).unwrap_or_else(|| "?".into()),
+                    format_radio_strength(self.radio_strength),
+                ))
+                .unwrap_or_default();
+            let make_status = |radio: &str| format!(
                 "{}{}{}: {} Hz NR: {} WPM: {}",
                 self.mycallsign.as_ref().map(|call| format!("{call} ")).unwrap_or_default(),
-                self.radio_frequency
-                    .map(|value| match value {
-                        Some(hz) => format!("RF: {} {}  ", format_radio_frequency(hz), format_radio_strength(self.radio_strength)),
-                        None => format!("RF: ? {}  ", format_radio_strength(self.radio_strength)),
-                    })
-                    .unwrap_or_default(),
+                if radio.is_empty() { String::new() } else { format!("{radio}  ") },
                 if self.radio_frequency.is_some() { "Tone" } else { "Freq" },
                 self.frequency,
                 if self.noise_filter { "ON " } else { "OFF" },
                 self.wpm,
             );
+            let mut status = make_status(&radio);
+            let base_width: usize = status.chars().map(|c| c.width().unwrap_or(0)).sum();
+            let audio_width = if graph_rows == 0 && base_width + 2 + METER_WIDTH <= status_limit {
+                2 + METER_WIDTH
+            } else {
+                0
+            };
+            if !radio.is_empty() && base_width + 1 + RADIO_METER_WIDTH + audio_width <= status_limit {
+                status = make_status(&format!("{radio} {}", radio_meter(self.radio_strength)));
+            }
             let mut status_width = 0;
             let status: String = status
                 .chars()
                 .take_while(|character| {
                     status_width += character.width().unwrap_or(0);
-                    status_width <= status_limit.saturating_sub(if idea { 3 } else { 0 })
+                    status_width <= status_limit
                 })
                 .collect();
             let used: usize = status.chars().map(|c| c.width().unwrap_or(0)).sum();
@@ -610,9 +600,9 @@ impl Display {
                 output,
                 status_limit.saturating_sub(used),
             );
-            if idea {
-                line.write(" ", "\x1b[0m")?;
-                line.write("\u{1f4a1}", if warning { "\x1b[41m" } else { "\x1b[0m" })?;
+            line.remaining += ai_width;
+            if let Some(status) = ai {
+                write_ai_indicator(&mut line, status.phase)?;
             }
             if graph_rows == 0 {
                 line.write("  ", "\x1b[0m")?;
@@ -622,7 +612,7 @@ impl Display {
             let mut status = StatusLine::new(output, status_limit);
             if let Some(callsign) = &self.mycallsign {
                 status.write(callsign, "\x1b[1;96m")?;
-                status.write(" │ ", "\x1b[2m")?;
+                status.write("  ", "\x1b[2m")?;
             }
             if let Some(frequency) = self.radio_frequency {
                 status.write("RF ", "\x1b[0;36m")?;
@@ -630,16 +620,32 @@ impl Display {
                     &frequency.map(format_radio_frequency).unwrap_or_else(|| "?".into()),
                     "\x1b[1m",
                 )?;
-                status.write(" │ ", "\x1b[2m")?;
+                status.write("  ", "\x1b[2m")?;
+                status.write("S. ", "\x1b[0;36m")?;
                 status.write(&format_radio_strength(self.radio_strength), "\x1b[1;92m")?;
-                status.write(" │ ", "\x1b[2m")?;
+                let tail = format!(
+                    "  Tone {} Hz  NR OFF  WPM {}",
+                    self.frequency, self.wpm,
+                );
+                let tail_width: usize =
+                    tail.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + 4;
+                let audio_width = if graph_rows == 0 && status.remaining >= tail_width + 2 + METER_WIDTH {
+                    2 + METER_WIDTH
+                } else {
+                    0
+                };
+                if status.remaining >= 1 + RADIO_METER_WIDTH + tail_width + audio_width {
+                    status.write(" ", "\x1b[2m")?;
+                    status.write(&radio_meter(self.radio_strength), "\x1b[1;92m")?;
+                }
+                status.write("  ", "\x1b[2m")?;
             }
             status.write(
                 if self.radio_frequency.is_some() { "Tone " } else { "Freq " },
                 "\x1b[0;36m",
             )?;
             status.write(&format!("{} Hz", self.frequency), "\x1b[1m")?;
-            status.write(" │ ", "\x1b[2m")?;
+            status.write("  ", "\x1b[2m")?;
             status.write("NR ", "\x1b[0;36m")?;
             status.write(
                 if self.noise_filter { "ON" } else { "OFF" },
@@ -652,38 +658,27 @@ impl Display {
             if self.noise_filter {
                 status.write(" ", "\x1b[2m")?;
             }
-            status.write(" │ ", "\x1b[2m")?;
+            status.write("  ", "\x1b[2m")?;
             status.write("WPM ", "\x1b[0;36m")?;
             status.write(&self.wpm.to_string(), "\x1b[1m")?;
-            if idea {
-                status.write(" ", "\x1b[0m")?;
-                status.write("\u{1f4a1}", if warning { "\x1b[41m" } else { "\x1b[0m" })?;
-            }
-            if let Some(ollama) = self.ollama {
-                if columns >= 85 && status.remaining >= 7 {
-                    status.write(" │ AI ", "\x1b[2m")?;
-                    status.write("●", match ollama.phase {
-                        Phase::Waiting => "\x1b[90m",
-                        Phase::Working => "\x1b[1;96m",
-                        Phase::Ready => "\x1b[1;92m",
-                        Phase::Incomplete | Phase::Invalid | Phase::Error => "\x1b[1;91m",
-                    })?;
-                }
+            status.remaining += ai_width;
+            if let Some(ollama) = ai {
+                write_ai_indicator(&mut status, ollama.phase)?;
             }
             if self.transmitting {
-                status.write(" │ TX", "\x1b[1;95m")?;
+                status.write("  TX", "\x1b[1;95m")?;
             }
             if graph_rows == 0 {
-                status.write(" │ ", "\x1b[2m")?;
+                status.write("  ", "\x1b[2m")?;
                 write_meter(&mut status, self.level, self.peak)?;
             }
         }
         if graph_rows > 0 {
             write!(output, "\x1b[2;1H")?;
             let mut line = StatusLine::new(output, width);
-            let graph_width = width.saturating_sub(9 + METER_WIDTH + 1).min(SIGNAL_SAMPLES);
+            let graph_width = width.saturating_sub(8 + METER_WIDTH + 1).min(SIGNAL_SAMPLES);
             let graph = signal_graph(&self.signal_history, Instant::now(), graph_width);
-            line.write("SIGNAL ", "\x1b[1;36m")?;
+            line.write("AUDIO ", "\x1b[1;36m")?;
             line.write("● ", if self.transmitting {
                 "\x1b[1;91m"
             } else if self.receiving_tone {
@@ -874,6 +869,15 @@ impl<'a, W: Write> StatusLine<'a, W> {
     }
 }
 
+fn write_ai_indicator<W: Write>(status: &mut StatusLine<'_, W>, phase: Phase) -> io::Result<()> {
+    status.write(" AI ", "\x1b[2m")?;
+    status.write("●", match phase {
+        Phase::Working => "\x1b[1;92m",
+        Phase::Waiting | Phase::Ready => "\x1b[90m",
+        Phase::Incomplete | Phase::Invalid | Phase::Error => "\x1b[1;91m",
+    })
+}
+
 fn write_meter<W: Write>(status: &mut StatusLine<'_, W>, level: f64, peak: f64) -> io::Result<()> {
     for (index, cell) in level_meter(level, peak).chars().enumerate() {
         let (text, style) = match cell {
@@ -1045,25 +1049,20 @@ mod tests {
     }
 
     #[test]
-    fn ollama_warning_uses_red_idea_without_text() {
+    fn ollama_indicator_shows_warnings_on_compact_and_wide_terminals() {
         let mut display = Display::new(true, 600.0);
         for phase in [Phase::Incomplete, Phase::Invalid, Phase::Error] {
-            display.update_ollama_status(Status { phase }, Instant::now());
+            display.update_ollama_status(Status { phase });
             for width in [40, 80] {
                 let mut output = Vec::new();
                 display.render(&mut output, width, 4).unwrap();
                 let output = String::from_utf8(output).unwrap();
-                assert!(output.contains("\x1b[41m\u{1f4a1}\x1b[0m"));
+                assert!(output.contains(" AI \x1b[0m\x1b[1;91m●"));
                 assert!(!output.contains("Ollama!"));
+                assert!(!output.contains('\u{1f4a1}'));
                 assert!(output.contains("Freq"));
             }
         }
-        display.update_ollama_status(Status { phase: Phase::Working }, Instant::now());
-        let mut output = Vec::new();
-        display.render(&mut output, 80, 4).unwrap();
-        let output = String::from_utf8(output).unwrap();
-        assert!(output.contains('\u{1f4a1}'));
-        assert!(!output.contains("\x1b[41m"));
     }
 
     #[test]
@@ -1638,51 +1637,38 @@ mod tests {
     }
 
     #[test]
-    fn idea_follows_wpm_and_is_visible_after_completion() {
+    fn ai_indicator_is_green_only_during_requests() {
         let mut display = Display::new(true, 600.0);
-        let now = Instant::now();
-        let mut bytes = Vec::new();
-        display.render(&mut bytes, 80, 3).unwrap();
-        assert!(!String::from_utf8(bytes).unwrap().contains('\u{1f4a1}'));
-        display.update_ollama_status(
-            Status {
-                phase: Phase::Working,
-            },
-            now,
-        );
-        for width in [40, 80] {
+        for (phase, color) in [
+            (Phase::Waiting, "\x1b[90m"),
+            (Phase::Working, "\x1b[1;92m"),
+            (Phase::Ready, "\x1b[90m"),
+        ] {
+            display.update_ollama_status(Status { phase });
+            for width in [6, 23, 40, 80, 120] {
+                let mut bytes = Vec::new();
+                display.render(&mut bytes, width, 3).unwrap();
+                let text = String::from_utf8(bytes).unwrap();
+                let status = text.split("\x1b[2;1H").next().unwrap();
+                assert!(status.contains(&format!(" AI \x1b[0m{color}●")));
+                assert!(!status.contains('\u{1f4a1}'));
+            }
+        }
+    }
+
+    #[test]
+    fn ai_error_remains_visible_with_long_radio_status() {
+        let mut display = Display::new(true, 600.0);
+        display.set_mycallsign(Some("IU1BOW".into()));
+        display.set_radio_frequency(Some(28049100));
+        display.update_ollama_status(Status { phase: Phase::Error });
+        for width in [23, 50, 60, 74, 75, 100] {
             let mut bytes = Vec::new();
             display.render(&mut bytes, width, 3).unwrap();
             let text = String::from_utf8(bytes).unwrap();
             let status = text.split("\x1b[2;1H").next().unwrap();
-            assert_eq!(status.matches('\u{1f4a1}').count(), 1);
-            assert!(status.find('\u{1f4a1}').unwrap() > status.find("WPM").unwrap());
-            assert!(!status.contains(" CW "));
-            assert!(!status.contains("Ollama"));
+            assert!(status.contains(" AI \x1b[0m\x1b[1;91m●"));
         }
-        display.update_ollama_status(
-            Status {
-                phase: Phase::Ready,
-            },
-            now,
-        );
-        assert!(display.idea_visible(now + Duration::from_secs(1)));
-        assert!(!display.idea_visible(now + IDEA_HOLD));
-        display.update_ollama_status(
-            Status {
-                phase: Phase::Working,
-            },
-            now + Duration::from_secs(1),
-        );
-        assert!(display.idea_visible(now + Duration::from_secs(3)));
-        display.update_ollama_status(
-            Status {
-                phase: Phase::Ready,
-            },
-            now + Duration::from_secs(3),
-        );
-        assert!(display.idea_visible(now + Duration::from_secs(4)));
-        assert!(!display.idea_visible(now + Duration::from_secs(5)));
     }
 
     #[test]
@@ -1714,12 +1700,15 @@ mod tests {
 
     #[test]
     fn radio_strength_shows_s_units_and_follows_frequency() {
-        assert_eq!(format_radio_strength(RadioStrength::Measured(-60)), "<S1    ");
-        assert_eq!(format_radio_strength(RadioStrength::Measured(-12)), "S7     ");
-        assert_eq!(format_radio_strength(RadioStrength::Measured(0)), "S9     ");
-        assert_eq!(format_radio_strength(RadioStrength::Measured(20)), "S9+20  ");
-        assert_eq!(format_radio_strength(RadioStrength::Measured(1000)), "S9+999+");
-        assert_eq!(format_radio_strength(RadioStrength::Unsupported), "S--    ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(-60)), "<S1  ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(-12)), "S7   ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(0)), "S9   ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(20)), "S9+20");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(99)), "S9+99");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(100)), "+100 ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(999)), "+999 ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(1000)), ">+999");
+        assert_eq!(format_radio_strength(RadioStrength::Unsupported), "S--  ");
         let mut display = Display::new(false, 600.0);
         display.set_radio_frequency(Some(28_049_100));
         display.set_radio_strength(RadioStrength::Measured(-12));
@@ -1733,6 +1722,40 @@ mod tests {
     }
 
     #[test]
+    fn radio_meter_shows_instantaneous_strength_and_unknown_readings() {
+        assert_eq!(radio_meter(RadioStrength::Measured(-60)), "░░░░░░░░░░");
+        assert_eq!(radio_meter(RadioStrength::Measured(0)), "█████░░░░░");
+        assert_eq!(radio_meter(RadioStrength::Measured(60)), "██████████");
+        assert_eq!(radio_meter(RadioStrength::Measured(i32::MAX)), "██████████");
+        assert_eq!(radio_meter(RadioStrength::Unavailable), "──────────");
+        assert_eq!(radio_meter(RadioStrength::Unsupported), "──────────");
+
+        let mut display = Display::new(true, 600.0);
+        display.set_mycallsign(Some("IU1BOW".into()));
+        display.set_radio_frequency(Some(28_049_100));
+        display.set_radio_strength(RadioStrength::Measured(0));
+        for width in [80, 120] {
+            for transmitting in [false, true] {
+                display.transmitting = transmitting;
+                let mut output = Vec::new();
+                display.render(&mut output, width, 8).unwrap();
+                let output = String::from_utf8(output).unwrap();
+                let status = output.split("\x1b[2;1H").next().unwrap();
+                assert!(status.contains("S. "));
+                assert!(status.contains("█████░░░░░"));
+                assert!(status.contains("WPM"));
+                assert!(status.contains(" AI "));
+            }
+        }
+        display.set_radio_strength(RadioStrength::Unavailable);
+        let mut output = Vec::new();
+        display.render(&mut output, 120, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("S?"));
+        assert!(output.contains("──────────"));
+    }
+
+    #[test]
     fn radio_strength_changes_do_not_move_status_fields() {
         let mut display = Display::new(false, 600.0);
         display.set_radio_frequency(Some(28_049_100));
@@ -1742,6 +1765,8 @@ mod tests {
                 RadioStrength::Measured(-60),
                 RadioStrength::Measured(-24),
                 RadioStrength::Measured(20),
+                RadioStrength::Measured(100),
+                RadioStrength::Measured(1000),
                 RadioStrength::Unsupported,
                 RadioStrength::Unavailable,
             ] {
@@ -1760,36 +1785,60 @@ mod tests {
     }
 
     #[test]
+    fn status_fields_have_no_pipe_separators() {
+        let mut display = Display::new(true, 600.0);
+        display.set_mycallsign(Some("IU1BOW".into()));
+        display.set_radio_frequency(Some(28_049_100));
+        display.set_radio_strength(RadioStrength::Measured(-12));
+        display.transmitting = true;
+        display.update_level(1.0, 1.0, Instant::now());
+
+        for rows in [3, 8] {
+            let mut output = Vec::new();
+            display.render(&mut output, 120, rows).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let status = output.split("\x1b[2;1H").next().unwrap();
+            assert!(!status.contains('│'));
+            for label in ["IU1BOW", "RF ", "28.049.10", "S. ", "S7", "Tone", "NR", "WPM", "AI", "TX"] {
+                assert!(status.contains(label), "missing {label}");
+            }
+            if rows == 3 {
+                assert!(status.contains("\x1b[1;95;48;5;237m┃"));
+            }
+        }
+    }
+
+    #[test]
     fn indicator_lights_follow_rx_tx_and_ollama_states() {
         let mut display = Display::new(true, 600.0);
         display.set_radio_frequency(Some(28_049_100));
         display.receiving_tone = true;
-        display.update_ollama_status(Status { phase: Phase::Working }, Instant::now());
+        display.update_ollama_status(Status { phase: Phase::Working });
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("\x1b[0;36mRF "));
         assert!(!output.contains("● \x1b[0m\x1b[0;36mRF "));
-        assert!(output.contains("SIGNAL \x1b[0m\x1b[1;92m● "));
-        assert!(output.contains(" │ AI \x1b[0m\x1b[1;96m●"));
+        assert!(output.contains("AUDIO \x1b[0m\x1b[1;92m● "));
+        assert!(output.contains(" AI \x1b[0m\x1b[1;92m●"));
 
         display.set_radio_frequency(None);
         display.receiving_tone = false;
-        display.update_ollama_status(Status { phase: Phase::Error }, Instant::now());
+        display.update_ollama_status(Status { phase: Phase::Error });
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(!output.contains("● \x1b[0m\x1b[0;36mRF "));
-        assert!(output.contains("SIGNAL \x1b[0m\x1b[90m● "));
-        assert!(output.contains(" │ AI \x1b[0m\x1b[1;91m●"));
-        assert!(output.contains("\x1b[41m\u{1f4a1}\x1b[0m"));
+        assert!(output.contains("AUDIO \x1b[0m\x1b[90m● "));
+        assert!(output.contains(" AI \x1b[0m\x1b[1;91m●"));
+        assert!(!output.contains('\u{1f4a1}'));
 
         display.transmitting = true;
         display.receiving_tone = true;
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("SIGNAL \x1b[0m\x1b[1;91m● "));
+        assert!(output.contains("AUDIO \x1b[0m\x1b[1;91m● "));
     }
 
     #[test]
@@ -1804,10 +1853,10 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("NR \x1b[0m\x1b[1;32mON\x1b[0m"));
         let mut bytes = Vec::new();
-        display.render(&mut bytes, 23, 3).unwrap();
+        display.render(&mut bytes, 27, 3).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("NR: ON"));
-        assert!(text.contains('\u{1f4a1}'));
+        assert!(text.contains(" AI \x1b[0m\x1b[1;92m●"));
     }
 
     #[test]
@@ -1910,7 +1959,7 @@ mod tests {
         assert!(!rendered.contains("MY "));
         assert!(rendered.contains("28.049.10"));
         assert!(rendered.contains("\x1b[1;95;48;5;237m┃"));
-        assert!(rendered.contains("\x1b[2;1H\x1b[1;36mSIGNAL "));
+        assert!(rendered.contains("\x1b[2;1H\x1b[1;36mAUDIO "));
         assert!(!rendered.contains("now"));
         let (_, graph) = rendered.split_once("\x1b[2;1H").unwrap();
         assert!(graph.find("┃").unwrap() < graph.find("▇").unwrap());
@@ -1997,19 +2046,14 @@ mod tests {
     }
 
     #[test]
-    fn wide_status_has_colored_meter_and_fits_with_idea() {
+    fn wide_status_has_colored_meter_and_fits_with_ai_indicator() {
         let mut display = Display::new(true, 600.0);
         display.update_level(1.0, 1.0, Instant::now());
-        display.update_ollama_status(
-            Status {
-                phase: Phase::Working,
-            },
-            Instant::now(),
-        );
+        display.update_ollama_status(Status { phase: Phase::Working });
         let mut bytes = Vec::new();
         display.render(&mut bytes, 60, 3).unwrap();
         let output = String::from_utf8(bytes).unwrap();
-        assert!(output.contains("\x1b[0m\u{1f4a1}\x1b[0m"));
+        assert!(output.contains(" AI \x1b[0m\x1b[1;92m●"));
         assert!(output.contains("\x1b[1;32;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;33;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;31;48;5;237m█\x1b[0m"));

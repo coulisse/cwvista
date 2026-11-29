@@ -479,7 +479,8 @@ fn ollama_corrects_decoded_audio_instead_of_printing_raw_text() {
     );
     assert_eq!(output.stdout, b"CQ CQ");
     let status = String::from_utf8_lossy(&output.stderr);
-    assert!(status.contains('\u{1f4a1}'));
+    assert!(status.contains("AI: elaborazione"));
+    assert!(!status.contains('\u{1f4a1}'));
     assert!(!status.contains("Ollama:"));
 }
 
@@ -658,7 +659,7 @@ fn ollama_reports_unchanged_response() {
     server.join().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"SOS SOS");
-    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f4a1}'));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("AI: elaborazione"));
 }
 
 #[test]
@@ -678,9 +679,149 @@ fn ollama_errors_are_reported() {
         &audio(8000, 20.0),
     );
     server.join().unwrap();
-    assert!(!output.status.success());
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SOS SOS");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Ollama"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f4a1}'));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("testo originale conservato"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("AI: elaborazione"));
+}
+
+#[test]
+fn ollama_disconnect_after_preflight_preserves_received_text() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, _) = read_request(&mut stream);
+        assert!(path.starts_with("POST /api/show "));
+        drop(listener);
+        respond_model_exists(&mut stream);
+    });
+    let output = run_with_input(
+        &["--stdin", "--ollama", "--ollama-port", &port.to_string()],
+        &audio(8000, 20.0),
+    );
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"SOS SOS");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Ollama"));
+    assert!(error.contains("testo originale conservato"));
+}
+
+fn mock_ollama_recovering() -> (u16, thread::JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut requests = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while requests < 3 && std::time::Instant::now() < deadline {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            let (path, body) = read_request(&mut stream);
+            if path.starts_with("POST /api/show ") {
+                respond_model_exists(&mut stream);
+                continue;
+            }
+            assert!(path.starts_with("POST /api/generate "));
+            requests += 1;
+            if requests == 1 {
+                continue;
+            }
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let response = serde_json::json!({
+                "response": body["prompt"].as_str().unwrap().replace("SOS", "S0S"),
+                "done": true,
+                "done_reason": "stop"
+            }).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            ).unwrap();
+        }
+        requests
+    });
+    (port, server)
+}
+
+#[test]
+fn ollama_retries_after_runtime_failure() {
+    let (port, server) = mock_ollama_recovering();
+    let mut input = Vec::new();
+    for _ in 0..8 {
+        input.extend(audio(8000, 20.0));
+    }
+    let output = run_with_input(
+        &["--stdin", "--ollama", "--ollama-port", &port.to_string()],
+        &input,
+    );
+    assert_eq!(server.join().unwrap(), 3);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}{}", "SOS ".repeat(4), "S0S ".repeat(11) + "S0S")
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("testo originale conservato"));
+}
+
+#[test]
+fn ollama_failure_and_recovery_update_terminal_indicator() {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    let (port, server) = mock_ollama_recovering();
+    let mut master = -1;
+    let mut slave = -1;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+        .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave))
+        .spawn()
+        .unwrap();
+    let reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = master.read_to_end(&mut output);
+        if let Err(error) = result {
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        }
+        output
+    });
+    let mut input = Vec::new();
+    for _ in 0..8 {
+        input.extend(audio(8000, 20.0));
+    }
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(server.join().unwrap(), 3);
+    let output = String::from_utf8(reader.join().unwrap()).unwrap();
+    assert!(status.success(), "{output}");
+    let red = output.find(" AI \x1b[0m\x1b[1;91m●").unwrap();
+    assert!(output[red..].contains(" AI \x1b[0m\x1b[90m●"));
+    assert!(!output.contains("cwvista: Ollama:"));
 }
 
 #[test]
@@ -778,7 +919,8 @@ fn debug_log_contains_actual_request_and_response_and_appends() {
         &audio(8000, 20.0),
     );
     server.join().unwrap();
-    assert!(!output.status.success());
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SOS SOS");
     let appended = std::fs::read_to_string(&path).unwrap();
     assert!(appended.starts_with(&log));
     assert_eq!(appended, format!("{log}\n--- Input ---\nSOS SOS\n"));

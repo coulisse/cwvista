@@ -41,10 +41,10 @@ pub struct Reply {
     pub warning: Option<ResponseWarning>,
 }
 
-#[derive(Clone, Copy)]
 pub enum ResponseWarning {
     Incomplete,
     Invalid,
+    Error(String),
 }
 
 impl Job {
@@ -184,11 +184,18 @@ impl Corrector {
             .send_json(body)
         {
             Ok(response) => response,
-            Err(error) => return Err(io::Error::other(format!("Ollama: {error}"))),
+            Err(error) => {
+                let message = format!("Ollama: {error}");
+                return Ok(job.original_reply(Some(ResponseWarning::Error(message))));
+            }
         };
-        let body = response
-            .into_string()
-            .map_err(|error| io::Error::other(format!("lettura risposta Ollama: {error}")))?;
+        let body = match response.into_string() {
+            Ok(body) => body,
+            Err(error) => {
+                let message = format!("lettura risposta Ollama: {error}");
+                return Ok(job.original_reply(Some(ResponseWarning::Error(message))));
+            }
+        };
         let value: Value = match serde_json::from_str(&body) {
             Ok(value) => value,
             Err(_) => return Ok(job.original_reply(Some(ResponseWarning::Invalid))),
