@@ -237,7 +237,7 @@ fn decode_audio(
     mut input: impl Read,
     config: &Config,
     decoded: &SyncSender<OutputEvent>,
-    levels: &SyncSender<f64>,
+    levels: &SyncSender<(f64, bool)>,
     stop: &AtomicBool,
     controls: (&AtomicU64, &AtomicBool),
     transmission: Option<Transmission>,
@@ -367,7 +367,7 @@ fn decode_audio(
         if tone {
             last_tone_sample = samples_read;
         }
-        match levels.try_send(magnitude) {
+        match levels.try_send((magnitude, tone)) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
                 return Err(io::Error::other("thread livello terminato"))
@@ -454,7 +454,7 @@ impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
 fn capture(
     config: Config,
     decoded: SyncSender<OutputEvent>,
-    levels: SyncSender<f64>,
+    levels: SyncSender<(f64, bool)>,
     stop: Arc<AtomicBool>,
     frequency: Arc<AtomicU64>,
     noise_filter: Arc<AtomicBool>,
@@ -950,7 +950,7 @@ fn run(config: Config) -> io::Result<()> {
         None
     };
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<OutputEvent>(128);
-    let (level_tx, level_rx) = mpsc::sync_channel::<f64>(32);
+    let (level_tx, level_rx) = mpsc::sync_channel::<(f64, bool)>(32);
     let wpm = Arc::new(AtomicU32::new(config.wpm.round() as u32));
     let output_wpm = Arc::clone(&wpm);
     let interactive = !config.stdin && io::stdin().is_terminal() && terminal::shared_terminal();
@@ -1313,9 +1313,11 @@ fn run(config: Config) -> io::Result<()> {
     let meter = thread::spawn(move || -> io::Result<()> {
         let mut last_update = Instant::now() - Duration::from_secs(1);
         let mut window_peak = 0.0_f64;
+        let mut tone_in_window = false;
         let mut signal = SignalSampler::new(Instant::now());
-        for level in level_rx {
+        for (level, tone) in level_rx {
             window_peak = window_peak.max(level);
+            tone_in_window |= tone;
             if display.is_some() {
                 signal.record(Instant::now(), level);
             }
@@ -1327,7 +1329,7 @@ fn run(config: Config) -> io::Result<()> {
                     display
                         .lock()
                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
-                        .level(level, window_peak, &signal.samples)?;
+                        .level(level, window_peak, tone_in_window, &signal.samples)?;
                     signal.samples.clear();
                 } else {
                     let stderr = io::stderr();
@@ -1341,6 +1343,7 @@ fn run(config: Config) -> io::Result<()> {
                 }
                 last_update = Instant::now();
                 window_peak = 0.0;
+                tone_in_window = false;
             }
         }
         Ok(())

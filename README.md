@@ -129,6 +129,11 @@ e fino a 6,4 secondi di storia. Il livello corrente e il picco sono mostrati
 prima dello storico. La scala e logaritmica come la barra; gli intervalli tra
 campioni vengono interpolati e non mostrano quindi l'andamento reale durante
 eventuali interruzioni. Nei terminali piccoli il grafico viene nascosto.
+Il punto accanto a `SIGNAL` e verde quando il decoder rileva un tono CW
+durante l'ultimo aggiornamento, rosso in trasmissione e grigio altrimenti.
+Su terminali sufficientemente larghi, `AI` indica lo stato Ollama
+(grigio in attesa, ciano attivo, verde risposta
+valida, rosso avviso); la lampadina mantiene il comportamento precedente.
 
 La frequenza iniziale e 600 Hz, la frequenza di campionamento e 8000 Hz.
 Regolare `--frequency` sul tono e, se necessario, `--threshold` (ampiezza

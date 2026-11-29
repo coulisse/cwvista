@@ -90,6 +90,7 @@ pub struct Display {
     frequency: f64,
     radio_frequency: Option<Option<u64>>,
     radio_strength: RadioStrength,
+    receiving_tone: bool,
     ollama: Option<Status>,
     idea_until: Option<Instant>,
     noise_filter: bool,
@@ -123,6 +124,7 @@ impl Display {
             frequency,
             radio_frequency: None,
             radio_strength: RadioStrength::Unavailable,
+            receiving_tone: false,
             ollama: ollama.then(Status::new),
             idea_until: None,
             noise_filter: false,
@@ -156,6 +158,7 @@ impl Display {
 
     pub fn transmit_start(&mut self) -> io::Result<()> {
         self.transmitting = true;
+        self.receiving_tone = false;
         if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
             self.push_transmitted('\n');
         }
@@ -439,9 +442,11 @@ impl Display {
         &mut self,
         level: f64,
         window_peak: f64,
+        tone: bool,
         samples: &[(Instant, f64)],
     ) -> io::Result<()> {
         self.update_level(level, window_peak, Instant::now());
+        self.receiving_tone = tone && !self.transmitting;
         self.update_signal_history(samples);
         if !self.word_complete
             && self
@@ -654,6 +659,17 @@ impl Display {
                 status.write(" ", "\x1b[0m")?;
                 status.write("\u{1f4a1}", if warning { "\x1b[41m" } else { "\x1b[0m" })?;
             }
+            if let Some(ollama) = self.ollama {
+                if columns >= 85 && status.remaining >= 7 {
+                    status.write(" │ AI ", "\x1b[2m")?;
+                    status.write("●", match ollama.phase {
+                        Phase::Waiting => "\x1b[90m",
+                        Phase::Working => "\x1b[1;96m",
+                        Phase::Ready => "\x1b[1;92m",
+                        Phase::Incomplete | Phase::Invalid | Phase::Error => "\x1b[1;91m",
+                    })?;
+                }
+            }
             if self.transmitting {
                 status.write(" │ TX", "\x1b[1;95m")?;
             }
@@ -665,11 +681,18 @@ impl Display {
         if graph_rows > 0 {
             write!(output, "\x1b[2;1H")?;
             let mut line = StatusLine::new(output, width);
-            let graph_width = width.saturating_sub(8 + METER_WIDTH + 3).min(SIGNAL_SAMPLES);
+            let graph_width = width.saturating_sub(9 + METER_WIDTH + 1).min(SIGNAL_SAMPLES);
             let graph = signal_graph(&self.signal_history, Instant::now(), graph_width);
-            line.write(" SIGNAL ", "\x1b[1;36m")?;
+            line.write("SIGNAL ", "\x1b[1;36m")?;
+            line.write("● ", if self.transmitting {
+                "\x1b[1;91m"
+            } else if self.receiving_tone {
+                "\x1b[1;92m"
+            } else {
+                "\x1b[90m"
+            })?;
             write_meter(&mut line, self.level, self.peak)?;
-            line.write(" │ ", "\x1b[2m")?;
+            line.write(" ", "\x1b[2m")?;
             line.write(&graph, "\x1b[1;36m")?;
         }
         for index in 0..info_rows {
@@ -1737,6 +1760,39 @@ mod tests {
     }
 
     #[test]
+    fn indicator_lights_follow_rx_tx_and_ollama_states() {
+        let mut display = Display::new(true, 600.0);
+        display.set_radio_frequency(Some(28_049_100));
+        display.receiving_tone = true;
+        display.update_ollama_status(Status { phase: Phase::Working }, Instant::now());
+        let mut output = Vec::new();
+        display.render(&mut output, 120, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b[0;36mRF "));
+        assert!(!output.contains("● \x1b[0m\x1b[0;36mRF "));
+        assert!(output.contains("SIGNAL \x1b[0m\x1b[1;92m● "));
+        assert!(output.contains(" │ AI \x1b[0m\x1b[1;96m●"));
+
+        display.set_radio_frequency(None);
+        display.receiving_tone = false;
+        display.update_ollama_status(Status { phase: Phase::Error }, Instant::now());
+        let mut output = Vec::new();
+        display.render(&mut output, 120, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("● \x1b[0m\x1b[0;36mRF "));
+        assert!(output.contains("SIGNAL \x1b[0m\x1b[90m● "));
+        assert!(output.contains(" │ AI \x1b[0m\x1b[1;91m●"));
+        assert!(output.contains("\x1b[41m\u{1f4a1}\x1b[0m"));
+
+        display.transmitting = true;
+        display.receiving_tone = true;
+        let mut output = Vec::new();
+        display.render(&mut output, 120, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("SIGNAL \x1b[0m\x1b[1;91m● "));
+    }
+
+    #[test]
     fn status_shows_filter_state_and_clips_unicode_safely() {
         let mut display = Display::new(true, 600.0);
         display.noise_filter = true;
@@ -1854,10 +1910,11 @@ mod tests {
         assert!(!rendered.contains("MY "));
         assert!(rendered.contains("28.049.10"));
         assert!(rendered.contains("\x1b[1;95;48;5;237m┃"));
-        assert!(rendered.contains("\x1b[2;1H\x1b[1;36m SIGNAL "));
+        assert!(rendered.contains("\x1b[2;1H\x1b[1;36mSIGNAL "));
         assert!(!rendered.contains("now"));
         let (_, graph) = rendered.split_once("\x1b[2;1H").unwrap();
         assert!(graph.find("┃").unwrap() < graph.find("▇").unwrap());
+        assert!(!graph.split("\x1b[3;1H").next().unwrap().contains('│'));
         assert!(rendered.ends_with("\x1b[3;1HE"));
 
         let mut output = Vec::new();
@@ -1876,7 +1933,7 @@ mod tests {
         assert!(!rendered.contains("MY IZ1ABC"));
         assert!(rendered.contains("Freq") || rendered.contains("Tone"));
         assert!(rendered.contains("\x1b[2;1H"));
-        assert!(!rendered.contains(" SIGNAL "));
+        assert!(!rendered.contains("SIGNAL "));
     }
 
     #[test]
