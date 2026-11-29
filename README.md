@@ -40,6 +40,7 @@ Ctrl-C arresta la cattura. `--help` elenca tutte le opzioni.
 | `--frequency HZ` | Frequenza del tono, da 100 Hz a un quarto di `--rate` | `600` |
 | `--threshold N` | Soglia minima normalizzata, da 0.0001 a 1 | `0.01` |
 | `--wpm N` | Stima iniziale della velocita, da 5 a 60 WPM | `20` |
+| `--rigctld IP:PORTA` | Abilita radio Hamlib tramite server rigctld | disattivato |
 | `--status` | Mostra frequenza, filtro, livello e WPM | disattivato |
 | `--callsigns` | Evidenzia nominativi plausibili e mostra dati DXCC | disattivato |
 | `--ollama` | Abilita la correzione locale | disattivato |
@@ -85,7 +86,7 @@ la schermata segnala l'errore (`CTY!` se usa la cache). Il download non
 blocca la decodifica.
 
 Su un terminale condiviso da stdout e stderr, tre righe sotto lo stato mostrano
-i tre nominativi distinti piu recenti, dal piu recente, con entita DXCC,
+i tre nominativi distinti piu recenti, con il piu recente in basso, con entita DXCC,
 continente, zone CQ e ITU, coordinate e scostamento UTC indicativi. Nei
 terminali con meno di cinque righe lo spazio si riduce per conservare una riga
 di testo. Le coordinate usano longitudine
@@ -93,6 +94,7 @@ positiva verso est. Si tratta dei dati associati al prefisso, non
 necessariamente della posizione effettiva della stazione; UTC non considera
 automaticamente l'ora legale. I prefissi portatili e le eccezioni esatte CTY
 vengono riconosciuti; `/MM` e `/AM` non vengono attribuiti a una nazione.
+Una nuova occorrenza di un nominativo gia visto lo riporta nella riga in basso.
 
 Un nominativo completo e plausibile con prefisso noto appare verde; l'ultima
 parola viene considerata completa dopo due secondi di inattivita o a fine
@@ -114,10 +116,14 @@ dal verde al giallo e al rosso; sui terminali stretti usa una versione compatta.
 
 La frequenza iniziale e 600 Hz, la frequenza di campionamento e 8000 Hz.
 Regolare `--frequency` sul tono e, se necessario, `--threshold` (ampiezza
-normalizzata minima) per escludere il rumore. Il filtro analizza blocchi di
-circa 8 ms (64 campioni a 8000 Hz); 8000 Hz e consigliato per la ricezione CW.
-Durante l'acquisizione interattiva con `arecord`, usare le frecce sinistra e
-destra per modificare la frequenza di 10 Hz, oppure su e giu per 50 Hz. Con
+normalizzata minima) per escludere il rumore. Il rilevatore Goertzel usa una
+finestra di 14 ms, aggiornata ogni 4 ms (32 campioni a 8000 Hz), e soglie
+distinte di attivazione e rilascio, adattate anche al rumore a larga banda.
+La maggiore selettivita attenua i toni lontani dalla frequenza impostata:
+regolarla vicino al segnale ricevuto. La velocita viene stimata dai tempi recenti
+dei segnali; impulsi troppo brevi vengono scartati. 8000 Hz e consigliato per la ricezione CW.
+Durante l'acquisizione interattiva con `arecord`, usare Pagina Su e Pagina Giu
+per aumentare o diminuire la frequenza del tono di 10 Hz. Con
 `--status` la frequenza corrente appare nella riga di stato. I tasti richiedono
 stdin, stdout e stderr sullo stesso terminale in primo piano; non sono attivi
 con `--stdin` o con output reindirizzato.
@@ -125,7 +131,9 @@ con `--stdin` o con output reindirizzato.
 Premere `Ctrl+N` per attivare o disattivare il filtro anti-fruscio; nella riga di
 stato `NR: ON/OFF` indica la selezione. All'avvio e disattivato. Il filtro
 riduce i falsi rilevamenti da rumore a larga banda confrontando l'energia del
-tono con quella complessiva prima di decidere se decodificare un tono. La barra
+tono con quella complessiva su una finestra di 8 ms prima di decidere se
+decodificare un tono, per non escludere facilmente segnali leggermente
+fuori frequenza. La barra
 misura il livello prima di questo controllo, quindi non cambia attivando NR.
 Il filtro non modifica l'audio e puo escludere segnali CW molto deboli; non
 elimina interferenze sulla stessa frequenza.
@@ -139,8 +147,11 @@ caratteri. Sono ammessi caratteri ASCII presenti nell'alfabeto Morse del
 programma, oltre a `=`, `+` e `-`. I caratteri non supportati vengono segnalati prima dell'invio.
 Le minuscole diventano maiuscole. Durante la trasmissione si puo preparare
 un altro messaggio, ma bisogna attendere la fine prima di premere Invio.
+Le frecce su e giu richiamano i messaggi inviati nella sessione corrente;
+scorrendo oltre il piu recente si torna al testo che si stava scrivendo.
+Le frecce sinistra e destra spostano il cursore nel testo TX.
 
-Il tono viene riprodotto da `aplay` sul dispositivo `--output-device`, alla
+Senza Hamlib, il tono viene riprodotto da `aplay` sul dispositivo `--output-device`, alla
 frequenza corrente. La velocita segue l'ultimo WPM ricevuto; prima di
 ricevere viene usato `--wpm`. Il testo trasmesso compare progressivamente
 in magenta nel testo continuo. La ricezione e sospesa durante l'invio e
@@ -149,6 +160,45 @@ Con Ollama il testo ricevuto in sospeso viene completato prima della
 trasmissione; il testo trasmesso non viene inviato al modello.
 Questa funzione genera soltanto audio: non controlla il PTT di una radio.
 Non e disponibile con `--stdin` o output reindirizzato.
+
+### Radio con Hamlib
+
+Per usare il generatore CW della radio e leggere la frequenza del VFO, avviare
+`rigctld` separatamente scegliendo modello, porta e velocita seriale. Per
+esempio, per un IC-7300 (modello Hamlib 3073):
+
+```sh
+rigctld -m 3073 -r /dev/ttyUSB0 -s 19200 -T 127.0.0.1
+# In un altro terminale:
+./target/release/cwvista --rigctld 127.0.0.1:4532 --status
+```
+
+Il dispositivo e la velocita sono esempi: usare quelli configurati nella radio.
+`rigctl -l` elenca i modelli Hamlib. Il server rigctld non autentica i client:
+non esporlo su reti non fidate.
+
+La barra mostra `RF` (frequenza VFO riportata dalla radio) e `Tone` (tono audio
+del decoder). La frequenza RF usa punti per le migliaia e nasconde l'ultima
+cifra degli Hz, senza arrotondare: 28049100 Hz appare come `28.049.10`.
+Non calcola eventuali offset RIT/XIT o la frequenza TX in split.
+Se la lettura fallisce mostra `RF ?` e segnala l'errore.
+
+Con `--rigctld` l'invio usa `send_morse`, non `aplay`; occorrono modo CW/CWR,
+full break-in e supporto Hamlib per lettura KEYSPD, invio, attesa e arresto CW.
+La velocita e quella impostata sulla radio, non il WPM ricevuto; non modificarla
+durante un messaggio. Il testo e accodato a blocchi di massimo 25 caratteri;
+parole piu lunghe possono avere una pausa nel mezzo. Il testo visualizzato
+indica i caratteri accodati, non una conferma che siano gia stati irradiati.
+La fine di ciascun blocco e stimata dalla velocita del keyer e verificata
+tramite `wait_morse`; questa stima non garantisce il completamento se i tempi
+effettivi della radio differiscono. La ricezione resta sospesa durante l'invio.
+
+L'arresto CAT su interruzione o errore e **best-effort**: se CAT o rigctld
+non rispondono, la radio puo continuare a trasmettere il testo gia accodato.
+Il comando di attesa Hamlib puo ritardare l'arresto; usare i controlli fisici
+della radio se necessario. Verificare modo, frequenza, collegamenti e carico
+appropriato prima di abilitare la trasmissione. Questa integrazione non e
+stata verificata su un IC-7300 reale.
 
 Per inviare audio da un'altra sorgente, usare PCM grezzo mono S16_LE alla
 frequenza indicata da `--rate`, ad esempio:
@@ -233,9 +283,9 @@ risposta, le parole modificate o aggiunte diventano ciano brillante e quelle
 invariate tornano al colore normale. L'output reindirizzato non contiene codici
 colore.
 
-Durante una richiesta a Ollama compare 🧠 a destra della riga di stato; resta
+Durante una richiesta a Ollama compare 💡 all'inizio della riga di stato; resta
 visibile per due secondi dopo la risposta. Con stdout reindirizzato, `--status`
-scrive 🧠 su stderr a ogni richiesta.
+scrive 💡 su stderr a ogni richiesta.
 
 Il modello puo modificare erroneamente parole, nominativi e numeri: verificare
 il risultato, specialmente per i dati radio importanti. Il prompt descrive i

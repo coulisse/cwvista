@@ -38,6 +38,10 @@ struct ArrowParser {
 #[derive(Debug, PartialEq)]
 pub enum Key {
     Tune(i32),
+    CursorLeft,
+    CursorRight,
+    PreviousTransmission,
+    NextTransmission,
     ToggleNoise,
     Character(char),
     Backspace,
@@ -49,17 +53,27 @@ impl ArrowParser {
     fn feed(&mut self, byte: u8) -> Option<Key> {
         match (self.state, byte) {
             (_, 0x1b) => self.state = 1,
-            (1, b'[' | b'O') => self.state = 2,
-            (2, key) => {
+            (1, b'[') => self.state = 2,
+            (1, b'O') => self.state = 6,
+            (2, b'5') => self.state = 3,
+            (2, b'6') => self.state = 4,
+            (2 | 6, key @ (b'A' | b'B' | b'C' | b'D')) => {
                 self.state = 0;
                 return match key {
-                    b'C' => Some(Key::Tune(10)),
-                    b'D' => Some(Key::Tune(-10)),
-                    b'A' => Some(Key::Tune(50)),
-                    b'B' => Some(Key::Tune(-50)),
+                    b'C' => Some(Key::CursorRight),
+                    b'D' => Some(Key::CursorLeft),
+                    b'A' => Some(Key::PreviousTransmission),
+                    b'B' => Some(Key::NextTransmission),
                     _ => None,
                 };
             }
+            (3 | 4, b'~') => {
+                let delta = if self.state == 3 { 10 } else { -10 };
+                self.state = 0;
+                return Some(Key::Tune(delta));
+            }
+            (2..=5, 0x40..=0x7e) => self.state = 0,
+            (2..=5, 0x20..=0x3f) => self.state = 5,
             (0, 0x0e) => return Some(Key::ToggleNoise),
             (0, b'\r' | b'\n') => return Some(Key::Enter),
             (0, 0x08 | 0x7f) => return Some(Key::Backspace),
@@ -68,6 +82,62 @@ impl ArrowParser {
             _ => self.state = 0,
         }
         None
+    }
+}
+
+#[derive(Default)]
+pub struct TransmissionHistory {
+    sent: Vec<String>,
+    browsing: Option<HistoryBrowse>,
+}
+
+struct HistoryBrowse {
+    entries: Vec<String>,
+    draft: String,
+    position: usize,
+}
+
+impl TransmissionHistory {
+    pub fn record(&mut self, text: String) {
+        self.sent.push(text);
+        self.browsing = None;
+    }
+
+    pub fn previous(&mut self, input: &mut String) {
+        if self.sent.is_empty() {
+            return;
+        }
+        let browse = self.browsing.get_or_insert_with(|| HistoryBrowse {
+            entries: self.sent.clone(),
+            draft: input.clone(),
+            position: self.sent.len(),
+        });
+        browse.save(input);
+        browse.position = browse.position.saturating_sub(1);
+        *input = browse.entries[browse.position].clone();
+    }
+
+    pub fn next(&mut self, input: &mut String) {
+        let Some(browse) = &mut self.browsing else {
+            return;
+        };
+        browse.save(input);
+        browse.position = (browse.position + 1).min(browse.entries.len());
+        *input = if browse.position == browse.entries.len() {
+            browse.draft.clone()
+        } else {
+            browse.entries[browse.position].clone()
+        };
+    }
+}
+
+impl HistoryBrowse {
+    fn save(&mut self, input: &str) {
+        if self.position == self.entries.len() {
+            self.draft = input.to_owned();
+        } else {
+            self.entries[self.position] = input.to_owned();
+        }
     }
 }
 
@@ -172,17 +242,19 @@ mod tests {
     #[test]
     fn parses_arrow_sequences_across_reads() {
         let mut parser = ArrowParser::default();
-        let keys: Vec<_> = b"\x1b[C\x1b[D\x1bOA\x1b[BnN\x0e\r\x7f"
+        let keys: Vec<_> = b"\x1b[C\x1b[D\x1bOA\x1b[B\x1b[5~\x1b[6~\x1b[3~\x1b[1;5CnN\x0e\r\x7f"
             .iter()
             .filter_map(|&byte| parser.feed(byte))
             .collect();
         assert_eq!(
             keys,
             [
+                Key::CursorRight,
+                Key::CursorLeft,
+                Key::PreviousTransmission,
+                Key::NextTransmission,
                 Key::Tune(10),
                 Key::Tune(-10),
-                Key::Tune(50),
-                Key::Tune(-50),
                 Key::Character('n'),
                 Key::Character('N'),
                 Key::ToggleNoise,
@@ -196,5 +268,37 @@ mod tests {
     fn tuning_stays_within_detector_limits() {
         assert_eq!(adjust_frequency(100.0, -50, 2000.0), 100.0);
         assert_eq!(adjust_frequency(1980.0, 50, 2000.0), 2000.0);
+    }
+
+    #[test]
+    fn history_navigation_preserves_draft_and_edits() {
+        let mut history = TransmissionHistory::default();
+        let mut input = "draft".to_owned();
+        history.previous(&mut input);
+        history.next(&mut input);
+        assert_eq!(input, "draft");
+        history.record("CQ".into());
+        history.record("TEST".into());
+        history.previous(&mut input);
+        assert_eq!(input, "TEST");
+        input.push('!');
+        history.previous(&mut input);
+        assert_eq!(input, "CQ");
+        history.previous(&mut input);
+        assert_eq!(input, "CQ");
+        history.next(&mut input);
+        assert_eq!(input, "TEST!");
+        history.next(&mut input);
+        assert_eq!(input, "draft");
+        history.next(&mut input);
+        assert_eq!(input, "draft");
+        history.previous(&mut input);
+        assert_eq!(input, "TEST!");
+        history.record("TEST!".into());
+        input.clear();
+        history.previous(&mut input);
+        assert_eq!(input, "TEST!");
+        history.previous(&mut input);
+        assert_eq!(input, "TEST");
     }
 }

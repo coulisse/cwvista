@@ -1,6 +1,7 @@
 mod callsign;
 mod correction;
 mod decoder;
+mod rig;
 mod terminal;
 mod transmit;
 mod tuning;
@@ -10,6 +11,7 @@ use decoder::{Decoded, Decoder, Detector};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -31,6 +33,7 @@ Uso: cwvista [opzioni]
   --frequency HZ        tono CW 100..rate/4 Hz (default: 600)
   --threshold N         soglia minima 0.0001..1 (default: 0.01)
   --wpm N               velocita iniziale 5..60 (default: 20)
+  --rigctld IP:PORTA    abilita CAT Hamlib tramite rigctld (CW e frequenza radio)
   --status              mostra frequenza, filtro, livello e WPM
   --callsigns           riconosce nominativi e dati DXCC con database CTY
   --ollama              corregge il testo con Ollama locale
@@ -42,8 +45,10 @@ Uso: cwvista [opzioni]
 
 Audio: mono, PCM firmato 16 bit little-endian. Il testo decodificato va su stdout.
 Durante la cattura interattiva: scrivere e premere Invio per trasmettere CW;
-frecce sinistra/destra +/-10 Hz, su/giu +/-50 Hz; Ctrl+N attiva/disattiva NR.
-La trasmissione usa l'ultimo WPM ricevuto, o --wpm prima della ricezione.
+Pagina Su/Giu +/-10 Hz, frecce sinistra/destra cursore, su/giu cronologia TX;
+Ctrl+N attiva/disattiva NR.
+La trasmissione audio usa l'ultimo WPM ricevuto, o --wpm prima della ricezione;
+con --rigctld usa il keyer e la velocita impostata sulla radio.
 --callsigns richiede curl e un terminale condiviso per stdout e stderr.
 Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; finestre sovrapposte
 di 25..40 caratteri, oppure blocchi brevi dopo 2 secondi di inattivita.
@@ -64,6 +69,7 @@ struct Config {
     ollama_port: u16,
     ollama_prompt: PathBuf,
     ollama_debug: Option<PathBuf>,
+    rigctld: Option<SocketAddr>,
 }
 
 fn parse_args() -> Result<Option<Config>, String> {
@@ -82,6 +88,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         ollama_port: 11434,
         ollama_prompt: PathBuf::from("ollama-prompt.md"),
         ollama_debug: None,
+        rigctld: None,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -92,7 +99,8 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--callsigns" => config.callsigns = true,
             "--ollama" => config.ollama = true,
             "--device" | "--output-device" | "--rate" | "--frequency" | "--threshold" | "--wpm"
-            | "--ollama-model" | "--ollama-port" | "--ollama-prompt" | "--ollama-debug" => {
+            | "--ollama-model" | "--ollama-port" | "--ollama-prompt" | "--ollama-debug"
+            | "--rigctld" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("{arg}: valore mancante"))?;
@@ -102,6 +110,11 @@ fn parse_args() -> Result<Option<Config>, String> {
                     "--ollama-model" => config.ollama_model = value,
                     "--ollama-prompt" => config.ollama_prompt = value.into(),
                     "--ollama-debug" => config.ollama_debug = Some(value.into()),
+                    "--rigctld" => {
+                        config.rigctld = Some(
+                            value.parse().map_err(|_| format!("{arg}: usare IP:PORTA numerico"))?,
+                        );
+                    }
                     "--ollama-port" => {
                         config.ollama_port = value
                             .parse()
@@ -192,8 +205,8 @@ fn decode_audio(
     transmission: Option<Transmission>,
 ) -> io::Result<()> {
     let (frequency, noise_filter) = controls;
-    let block_size = (config.rate as usize * 8) / 1000;
-    let mut detector = Detector::new(config.rate, config.frequency, config.threshold, block_size);
+    let block_size = (config.rate as usize * 4) / 1000;
+    let mut detector = Detector::new(config.rate, config.frequency, config.threshold);
     let mut decoder = Decoder::new(config.wpm);
     let mut bytes = vec![0u8; block_size * 2];
     let mut samples = vec![0i16; block_size];
@@ -238,8 +251,7 @@ fn decode_audio(
                     .join()
                     .map_err(|_| io::Error::other("thread trasmissione interrotto"))??;
                 tx.busy.store(false, Ordering::SeqCst);
-                detector =
-                    Detector::new(config.rate, current_frequency, config.threshold, block_size);
+                detector = Detector::new(config.rate, current_frequency, config.threshold);
                 decoder = Decoder::new(f64::from(tx.wpm.load(Ordering::Relaxed)).max(1.0));
                 samples_read = 0;
                 last_tone_sample = 0;
@@ -261,6 +273,7 @@ fn decode_audio(
                 let freq = f64::from_bits(frequency.load(Ordering::Relaxed));
                 let rate = config.rate;
                 let device = config.output_device.clone();
+                let rig = config.rigctld.map(rig::Rig::new);
                 transmitter = Some(thread::spawn(move || {
                     let (ack_tx, ack_rx) = mpsc::channel();
                     events
@@ -281,19 +294,19 @@ fn decode_audio(
                     events
                         .send(OutputEvent::TransmitStart)
                         .map_err(|_| io::Error::other("thread output terminato"))?;
-                    transmit::transmit(
-                        &text,
-                        freq,
-                        wpm.load(Ordering::Relaxed),
-                        rate,
-                        &device,
-                        &stop,
-                        |c| {
-                            events
-                                .send(OutputEvent::Transmitted(c))
-                                .map_err(|_| io::Error::other("thread output terminato"))
-                        },
-                    )?;
+                    let mut on_character = |c| {
+                        events
+                            .send(OutputEvent::Transmitted(c))
+                            .map_err(|_| io::Error::other("thread output terminato"))
+                    };
+                    if let Some(rig) = rig {
+                        rig.transmit(&text, &stop, &mut on_character)?;
+                    } else {
+                        transmit::transmit(
+                            &text, freq, wpm.load(Ordering::Relaxed), rate, &device, &stop,
+                            on_character,
+                        )?;
+                    }
                     events
                         .send(OutputEvent::TransmitEnd)
                         .map_err(|_| io::Error::other("thread output terminato"))
@@ -642,18 +655,18 @@ fn report_ollama_status(
             "cwvista: correzione Ollama non valida; testo originale conservato"
         )
     } else if log_status && status.phase == Phase::Working {
-        writeln!(io::stderr().lock(), "\u{1f9e0}")
+        writeln!(io::stderr().lock(), "\u{1f4a1}")
     } else {
         Ok(())
     }
 }
 
-fn refresh_brain(display: &Option<DisplayHandle>) -> io::Result<bool> {
+fn refresh_idea(display: &Option<DisplayHandle>) -> io::Result<bool> {
     if let Some(display) = display {
         display
             .lock()
             .map_err(|_| io::Error::other("blocco output danneggiato"))?
-            .refresh_brain()
+            .refresh_idea()
     } else {
         Ok(false)
     }
@@ -716,7 +729,7 @@ fn correcting_output(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        refresh_brain(&display)?;
+        refresh_idea(&display)?;
         while let Ok(reply) = replies.try_recv() {
             let reply = reply?;
             pending -= 1;
@@ -838,13 +851,15 @@ fn correcting_output(
     worker
         .join()
         .map_err(|_| io::Error::other("thread Ollama interrotto"))?;
-    while !stop.load(Ordering::Relaxed) && refresh_brain(&display)? {
+    while !stop.load(Ordering::Relaxed) && refresh_idea(&display)? {
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
 
 fn run(config: Config) -> io::Result<()> {
+    let rig = config.rigctld.map(rig::Rig::new);
+    let radio_frequency = rig.as_ref().map(rig::Rig::frequency).transpose()?;
     let status = config.status;
     let ollama = config.ollama;
     let model = config.ollama_model.clone();
@@ -905,6 +920,9 @@ fn run(config: Config) -> io::Result<()> {
         && terminal::shared_terminal()
     {
         let mut display = terminal::Display::new(ollama, config.frequency);
+        if rig.is_some() {
+            display.set_radio_frequency(radio_frequency);
+        }
         if config.callsigns {
             display.enable_callsigns();
         }
@@ -921,6 +939,51 @@ fn run(config: Config) -> io::Result<()> {
     let frequency = Arc::new(AtomicU64::new(config.frequency.to_bits()));
     let noise_filter = Arc::new(AtomicBool::new(false));
     let keyboard_done = Arc::new(AtomicBool::new(false));
+    let rig_thread = rig.map(|rig| {
+        let done = Arc::clone(&keyboard_done);
+        let display = display.clone();
+        thread::spawn(move || {
+            let mut last = radio_frequency;
+            if display.is_none() {
+                if let Some(value) = last {
+                    eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
+                }
+            }
+            while !done.load(Ordering::Relaxed) {
+                for _ in 0..10 {
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let value = match rig.frequency() {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        if last.is_some() {
+                            eprintln!("cwvista: lettura frequenza radio fallita: {error}");
+                        }
+                        None
+                    }
+                };
+                if value != last {
+                    if let Some(display) = &display {
+                        match display.lock() {
+                            Ok(mut display) => {
+                                display.set_radio_frequency(value);
+                                if let Err(error) = display.redraw() {
+                                    eprintln!("cwvista: errore visualizzazione radio: {error}");
+                                }
+                            }
+                            Err(_) => eprintln!("cwvista: blocco output radio danneggiato"),
+                        }
+                    } else if let Some(value) = value {
+                        eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
+                    }
+                    last = value;
+                }
+            }
+        })
+    });
     let (transmit_tx, transmit_rx) = mpsc::sync_channel::<String>(1);
     let transmit_busy = Arc::new(AtomicBool::new(false));
     let mut signal_guard = None;
@@ -971,11 +1034,13 @@ fn run(config: Config) -> io::Result<()> {
         thread::spawn(move || -> io::Result<()> {
             let result = (|| {
                 let mut input = String::new();
+                let mut cursor = 0usize;
+                let mut history = tuning::TransmissionHistory::default();
                 if let Some(display) = &display {
                     display
                         .lock()
                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
-                        .input(&input, None)?;
+                        .input(&input, cursor, None)?;
                 }
                 while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                     for key in keyboard.read_keys()? {
@@ -1013,9 +1078,40 @@ fn run(config: Config) -> io::Result<()> {
                                     )?;
                                 }
                             }
+                            tuning::Key::PreviousTransmission | tuning::Key::NextTransmission => {
+                                let previous_input = input.clone();
+                                match key {
+                                    tuning::Key::PreviousTransmission => history.previous(&mut input),
+                                    tuning::Key::NextTransmission => history.next(&mut input),
+                                    _ => unreachable!(),
+                                }
+                                if input != previous_input {
+                                    cursor = input.len();
+                                }
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(&input, cursor, None)?;
+                                }
+                            }
+                            tuning::Key::CursorLeft | tuning::Key::CursorRight => {
+                                cursor = match key {
+                                    tuning::Key::CursorLeft => cursor.saturating_sub(1),
+                                    tuning::Key::CursorRight => (cursor + 1).min(input.len()),
+                                    _ => unreachable!(),
+                                };
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(&input, cursor, None)?;
+                                }
+                            }
                             tuning::Key::Character(character) => {
                                 let error = if input.len() < 512 {
-                                    input.push(character);
+                                    input.insert(cursor, character);
+                                    cursor += 1;
                                     None
                                 } else {
                                     Some("Massimo 512 caratteri".into())
@@ -1024,7 +1120,7 @@ fn run(config: Config) -> io::Result<()> {
                                     display
                                         .lock()
                                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
-                                        .input(&input, error)?;
+                                        .input(&input, cursor, error)?;
                                 }
                             }
                             tuning::Key::InvalidInput => {
@@ -1034,17 +1130,21 @@ fn run(config: Config) -> io::Result<()> {
                                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
                                         .input(
                                             &input,
+                                            cursor,
                                             Some("Usare solo caratteri Morse ASCII".into()),
                                         )?;
                                 }
                             }
                             tuning::Key::Backspace => {
-                                input.pop();
+                                if cursor > 0 {
+                                    cursor -= 1;
+                                    input.remove(cursor);
+                                }
                                 if let Some(display) = &display {
                                     display
                                         .lock()
                                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
-                                        .input(&input, None)?;
+                                        .input(&input, cursor, None)?;
                                 }
                             }
                             tuning::Key::Enter => {
@@ -1062,12 +1162,14 @@ fn run(config: Config) -> io::Result<()> {
                                         {
                                             Some("Trasmissione gia in corso".into())
                                         } else {
-                                            if transmit_tx.send(text).is_err() {
+                                            if transmit_tx.send(text.clone()).is_err() {
                                                 return Err(io::Error::other(
                                                     "thread decoder terminato",
                                                 ));
                                             }
+                                            history.record(text);
                                             input.clear();
+                                            cursor = 0;
                                             None
                                         }
                                     }
@@ -1076,7 +1178,7 @@ fn run(config: Config) -> io::Result<()> {
                                     display
                                         .lock()
                                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
-                                        .input(&input, error)?;
+                                        .input(&input, cursor, error)?;
                                 }
                             }
                         }
@@ -1195,6 +1297,9 @@ fn run(config: Config) -> io::Result<()> {
         .join()
         .unwrap_or_else(|_| Err(io::Error::other("thread decoder interrotto")));
     keyboard_done.store(true, Ordering::Relaxed);
+    if let Some(thread) = rig_thread {
+        thread.join().map_err(|_| io::Error::other("thread radio interrotto"))?;
+    }
     if let Some(thread) = callsign_thread {
         thread
             .join()
@@ -1261,6 +1366,7 @@ mod tests {
             ollama_port: 11434,
             ollama_prompt: PathBuf::new(),
             ollama_debug: None,
+            rigctld: None,
         }
     }
 
@@ -1315,15 +1421,16 @@ mod tests {
 
     impl Read for ToneStream {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            if self.block == 165 {
+            if self.block == 330 {
                 return Ok(0);
             }
-            if self.retune && self.block == 80 {
+            if self.retune && self.block == 160 {
                 self.frequency.store(1200.0f64.to_bits(), Ordering::Relaxed);
             }
+            let samples_per_block = bytes.len() / 2;
             for (index, pair) in bytes.chunks_exact_mut(2).enumerate() {
-                let sample = if (80..105).contains(&self.block) {
-                    let position = self.block * 64 + index;
+                let sample = if (160..210).contains(&self.block) {
+                    let position = self.block * samples_per_block + index;
                     (12000.0 * (2.0 * PI * 1200.0 * position as f64 / 8000.0).sin()) as i16
                 } else {
                     0
@@ -1418,56 +1525,60 @@ mod tests {
     }
 
     #[test]
-    fn noise_filter_decodes_cw_in_broadband_hiss() {
-        let mut audio = Vec::new();
-        let mut seed = 0x1234_5678u32;
-        let mut segment = |tone: bool, units: usize| {
-            for _ in 0..480 * units {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let noise = (seed >> 16) as i32 * 16_000 / 65_535 - 8_000;
-                let signal = if tone {
-                    10_000.0 * (2.0 * PI * 600.0 * (audio.len() / 2) as f64 / 8000.0).sin()
-                } else {
-                    0.0
-                };
-                audio.extend_from_slice(&((noise + signal as i32) as i16).to_le_bytes());
-            }
-        };
-        segment(false, 10);
-        for code in ["...", "---", "..."] {
-            for (index, symbol) in code.chars().enumerate() {
-                if index > 0 {
-                    segment(false, 1);
+    fn noise_filter_decodes_cw_with_noise_and_offset() {
+        for (tone_frequency, noise_amplitude) in [(600.0, 8000), (520.0, 3000), (680.0, 3000)] {
+            let mut audio = Vec::new();
+            let mut seed = 0x1234_5678u32;
+            let mut segment = |tone: bool, units: usize| {
+                for _ in 0..480 * units {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = (seed >> 16) as i32 * (noise_amplitude * 2) / 65_535 - noise_amplitude;
+                    let signal = if tone {
+                        10_000.0
+                            * (2.0 * PI * tone_frequency * (audio.len() / 2) as f64 / 8000.0).sin()
+                    } else {
+                        0.0
+                    };
+                    audio.extend_from_slice(&((noise + signal as i32) as i16).to_le_bytes());
                 }
-                segment(true, if symbol == '.' { 1 } else { 3 });
+            };
+            segment(false, 10);
+            for code in ["...", "---", "..."] {
+                for (index, symbol) in code.chars().enumerate() {
+                    if index > 0 {
+                        segment(false, 1);
+                    }
+                    segment(true, if symbol == '.' { 1 } else { 3 });
+                }
+                segment(false, 3);
             }
-            segment(false, 3);
+            segment(false, 20);
+            let config = config(20.0);
+            let frequency = AtomicU64::new(config.frequency.to_bits());
+            let (decoded_tx, decoded_rx) = mpsc::sync_channel(128);
+            let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
+            decode_audio(
+                io::Cursor::new(audio),
+                &config,
+                &decoded_tx,
+                &levels_tx,
+                &AtomicBool::new(false),
+                (&frequency, &AtomicBool::new(true)),
+                None,
+            )
+            .unwrap();
+            drop(decoded_tx);
+            assert_eq!(
+                decoded_rx
+                    .iter()
+                    .map(|item| match item {
+                        OutputEvent::Received(item) => item.character,
+                        _ => panic!("evento inatteso"),
+                    })
+                    .collect::<String>(),
+                "SOS",
+                "tone {tone_frequency} Hz, noise amplitude {noise_amplitude}"
+            );
         }
-        segment(false, 20);
-        let config = config(20.0);
-        let frequency = AtomicU64::new(config.frequency.to_bits());
-        let (decoded_tx, decoded_rx) = mpsc::sync_channel(128);
-        let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
-        decode_audio(
-            io::Cursor::new(audio),
-            &config,
-            &decoded_tx,
-            &levels_tx,
-            &AtomicBool::new(false),
-            (&frequency, &AtomicBool::new(true)),
-            None,
-        )
-        .unwrap();
-        drop(decoded_tx);
-        assert_eq!(
-            decoded_rx
-                .iter()
-                .map(|item| match item {
-                    OutputEvent::Received(item) => item.character,
-                    _ => panic!("evento inatteso"),
-                })
-                .collect::<String>(),
-            "SOS"
-        );
     }
 }

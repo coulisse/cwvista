@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 #[derive(Debug, PartialEq)]
@@ -11,30 +12,44 @@ pub struct Detector {
     sample_rate: u32,
     window: Vec<f64>,
     window_sum: f64,
+    noise_window: Vec<f64>,
+    noise_window_sum: f64,
+    history: VecDeque<f64>,
     average: f64,
     floor: f64,
     noise_filter: bool,
+    tone: bool,
 }
 
 impl Detector {
-    pub fn new(sample_rate: u32, frequency: f64, floor: f64, block_size: usize) -> Self {
-        let window: Vec<_> = (0..block_size)
-            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (block_size - 1) as f64).cos())
+    pub fn new(sample_rate: u32, frequency: f64, floor: f64) -> Self {
+        let window_size = (sample_rate as usize * 14) / 1000;
+        let window: Vec<_> = (0..window_size)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (window_size - 1) as f64).cos())
+            .collect();
+        let noise_window_size = (sample_rate as usize * 8) / 1000;
+        let noise_window: Vec<_> = (0..noise_window_size)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (noise_window_size - 1) as f64).cos())
             .collect();
         Self {
             coeff: 2.0 * (2.0 * PI * frequency / sample_rate as f64).cos(),
             sample_rate,
             window_sum: window.iter().sum(),
             window,
+            noise_window_sum: noise_window.iter().sum(),
+            noise_window,
+            history: VecDeque::from(vec![0.0; window_size]),
             average: floor / 0.6,
             floor,
             noise_filter: false,
+            tone: false,
         }
     }
 
     pub fn set_frequency(&mut self, frequency: f64) {
         self.coeff = 2.0 * (2.0 * PI * frequency / self.sample_rate as f64).cos();
         self.average = self.floor / 0.6;
+        self.tone = false;
     }
 
     pub fn set_noise_filter(&mut self, enabled: bool) {
@@ -42,38 +57,49 @@ impl Detector {
     }
 
     pub fn process(&mut self, samples: &[i16]) -> (f64, bool) {
+        for sample in samples {
+            self.history.pop_front();
+            self.history.push_back(f64::from(*sample) / 32768.0);
+        }
+        let (magnitude, rms) = self.measure(&self.window, self.window_sum);
+        let target = magnitude.max(self.floor / 0.6);
+        self.average += (target - self.average) / if target < self.average { 30.0 } else { 6.0 };
+        let noise = (rms * rms - magnitude * magnitude / 2.0).max(0.0).sqrt();
+        let threshold = if self.tone {
+            self.floor.max(self.average * 0.45).max(noise * 0.45)
+        } else {
+            self.floor.max(self.average * 0.6).max(noise * 0.55)
+        };
+        let noise_filter_passes = if self.noise_filter {
+            let (level, rms) = self.measure(&self.noise_window, self.noise_window_sum);
+            level > 0.7 * rms
+        } else {
+            true
+        };
+        self.tone = magnitude > threshold && noise_filter_passes;
+        (magnitude, self.tone)
+    }
+
+    fn measure(&self, window: &[f64], window_sum: f64) -> (f64, f64) {
         let mut q1 = 0.0;
         let mut q2 = 0.0;
         let mut weighted_sum = 0.0;
         let mut weighted_power = 0.0;
-        for (sample, window) in samples.iter().zip(&self.window) {
-            let value = f64::from(*sample) / 32768.0;
+        for (value, window) in self.history.iter()
+            .skip(self.history.len() - window.len())
+            .zip(window)
+        {
             let q0 = self.coeff * q1 - q2 + value * window;
             q2 = q1;
             q1 = q0;
-            if self.noise_filter {
-                weighted_sum += value * window;
-                weighted_power += value * value * window;
-            }
+            weighted_sum += value * window;
+            weighted_power += value * value * window;
         }
         let magnitude =
-            2.0 * (q1 * q1 + q2 * q2 - self.coeff * q1 * q2).max(0.0).sqrt() / self.window_sum;
-        if magnitude > self.floor {
-            self.average += (magnitude - self.average) / 6.0;
-        }
-        let rms = if self.noise_filter {
-            let mean = weighted_sum / self.window_sum;
-            (weighted_power / self.window_sum - mean * mean)
-                .max(0.0)
-                .sqrt()
-        } else {
-            0.0
-        };
-        (
-            magnitude,
-            magnitude > (self.average * 0.6).max(self.floor)
-                && (!self.noise_filter || magnitude > 0.7 * rms),
-        )
+            2.0 * (q1 * q1 + q2 * q2 - self.coeff * q1 * q2).max(0.0).sqrt() / window_sum;
+        let mean = weighted_sum / window_sum;
+        let rms = (weighted_power / window_sum - mean * mean).max(0.0).sqrt();
+        (magnitude, rms)
     }
 }
 
@@ -83,9 +109,12 @@ pub struct Decoder {
     raw_since: f64,
     state: bool,
     state_since: f64,
-    code: String,
+    gap_since: f64,
+    pulses: Vec<f64>,
+    dot_samples: VecDeque<f64>,
     emitted_letter: bool,
     emitted_word: bool,
+    pending_word: bool,
 }
 
 impl Decoder {
@@ -96,9 +125,12 @@ impl Decoder {
             raw_since: 0.0,
             state: false,
             state_since: 0.0,
-            code: String::new(),
+            gap_since: 0.0,
+            pulses: Vec::new(),
+            dot_samples: VecDeque::new(),
             emitted_letter: false,
             emitted_word: true,
+            pending_word: false,
         }
     }
 
@@ -108,29 +140,67 @@ impl Decoder {
             self.raw = raw;
             self.raw_since = time;
         }
-        if self.raw != self.state && time - self.raw_since >= 0.006 {
+        let debounce = (self.dot * 0.12).clamp(0.004, 0.008);
+        if self.raw != self.state && time - self.raw_since >= debounce {
             // Timestamp the beginning of the stable transition, not its confirmation.
             let transition = self.raw_since;
             if self.raw {
-                self.emit_gaps(transition, &mut output);
-                if transition - self.state_since >= self.dot * 5.0
-                    && !self.emitted_word
-                    && self.emitted_letter
-                {
-                    output.push(Decoded {
-                        character: ' ',
-                        wpm: self.wpm(),
-                    });
+                let gap = transition - self.gap_since;
+                if let Some(&previous) = self.pulses.last() {
+                    let short_gap = gap >= 0.012
+                        && gap < self.dot * 0.7
+                        && (2.2..=4.2).contains(&(previous / gap));
+                    let short_pulse = previous >= 0.012
+                        && previous < self.dot * 0.7
+                        && (2.2..=4.2).contains(&(gap / previous));
+                    if short_gap || short_pulse {
+                        self.dot = if short_gap { gap } else { previous }.clamp(0.012, 0.24);
+                        self.dot_samples.clear();
+                    }
                 }
-                self.emitted_letter = false;
-                self.emitted_word = false;
+                self.emit_gaps(transition, &mut output);
+                self.pending_word |= gap >= self.dot * 5.0
+                    && !self.emitted_word
+                    && self.emitted_letter;
             } else {
                 let duration = transition - self.state_since;
-                let is_dash = duration >= self.dot * 2.0;
-                let measured_dot = if is_dash { duration / 3.0 } else { duration };
-                if measured_dot > 0.0 {
-                    self.dot = (self.dot * 2.0 + measured_dot) / 3.0;
-                    self.code.push(if is_dash { '-' } else { '.' });
+                if duration >= (self.dot * 0.4).min(0.012) {
+                    let reacquire = self.pending_word || self.emitted_word;
+                    if self.pending_word {
+                        output.push(Decoded {
+                            character: ' ',
+                            wpm: self.wpm(),
+                        });
+                    }
+                    self.pending_word = false;
+                    self.emitted_letter = false;
+                    self.emitted_word = false;
+                    self.gap_since = transition;
+                    let ratio = duration / self.dot;
+                    let measured_dot = if (0.65..=1.35).contains(&ratio) {
+                        Some(duration)
+                    } else if ratio >= 2.1 && duration <= 0.80 {
+                        Some(duration / 3.0)
+                    } else {
+                        None
+                    };
+                    if let Some(measured_dot) = measured_dot {
+                        if reacquire && ratio > 4.2 {
+                            self.dot = ((self.dot + measured_dot) * 0.5).clamp(0.012, 0.24);
+                            self.dot_samples.clear();
+                        }
+                        self.dot_samples.push_back(measured_dot);
+                        if self.dot_samples.len() > 7 {
+                            self.dot_samples.pop_front();
+                        }
+                        let mut sorted: Vec<_> = self.dot_samples.iter().copied().collect();
+                        sorted.sort_by(f64::total_cmp);
+                        let median = sorted[sorted.len() / 2];
+                        if !(reacquire && ratio > 4.2) {
+                            self.dot = (self.dot * 0.7 + median * 0.3).clamp(0.012, 0.24);
+                        }
+                    }
+                    self.pulses.push(duration);
                 }
             }
             self.state = self.raw;
@@ -148,15 +218,22 @@ impl Decoder {
         let mut output = Vec::new();
         if self.state {
             let duration = time - self.state_since;
-            self.code
-                .push(if duration >= self.dot * 2.0 { '-' } else { '.' });
+            if duration >= (self.dot * 0.4).min(0.012) {
+                if self.pending_word {
+                    output.push(Decoded {
+                        character: ' ',
+                        wpm: self.wpm(),
+                    });
+                }
+                self.pulses.push(duration);
+            }
         }
         self.emit_letter(&mut output);
         output
     }
 
     fn emit_gaps(&mut self, time: f64, output: &mut Vec<Decoded>) {
-        let gap = time - self.state_since;
+        let gap = time - self.gap_since;
         if gap >= self.dot * 2.0 && !self.emitted_letter {
             self.emit_letter(output);
             self.emitted_letter = true;
@@ -164,12 +241,15 @@ impl Decoder {
     }
 
     fn emit_letter(&mut self, output: &mut Vec<Decoded>) {
-        if !self.code.is_empty() {
+        if !self.pulses.is_empty() {
+            let code: String = self.pulses.iter().map(|duration| {
+                if *duration >= self.dot * 2.0 { '-' } else { '.' }
+            }).collect();
             output.push(Decoded {
-                character: translate(&self.code).unwrap_or('?'),
+                character: translate(&code).unwrap_or('?'),
                 wpm: self.wpm(),
             });
-            self.code.clear();
+            self.pulses.clear();
         }
     }
 
@@ -244,29 +324,34 @@ mod tests {
 
     #[test]
     fn detector_selects_target_and_rejects_silence() {
-        let mut detector = Detector::new(8000, 600.0, 0.01, 64);
+        let mut detector = Detector::new(8000, 600.0, 0.01);
         let tone: [i16; 64] = std::array::from_fn(|i| {
             (10000.0 * (2.0 * PI * 600.0 * i as f64 / 8000.0).sin()) as i16
         });
+        detector.process(&tone);
         assert!(detector.process(&tone).1);
+        detector.process(&[0; 64]);
         assert!(!detector.process(&[0; 64]).1);
     }
 
     #[test]
     fn detector_switches_frequency_during_streaming() {
-        let mut detector = Detector::new(8000, 600.0, 0.01, 64);
-        let tone: [i16; 64] = std::array::from_fn(|i| {
-            (10000.0 * (2.0 * PI * 1200.0 * i as f64 / 8000.0).sin()) as i16
-        });
-        assert!(!detector.process(&tone).1);
+        let mut detector = Detector::new(8000, 600.0, 0.01);
+        let tone = |block: usize| -> [i16; 64] {
+            std::array::from_fn(|i| {
+                (10000.0 * (2.0 * PI * 1200.0 * (block * 64 + i) as f64 / 8000.0).sin()) as i16
+            })
+        };
+        assert!(!detector.process(&tone(0)).1);
+        assert!(!detector.process(&tone(1)).1);
         detector.set_frequency(1200.0);
-        assert!(detector.process(&tone).1);
+        assert!(detector.process(&tone(2)).1);
     }
 
     #[test]
     fn noise_filter_rejects_broadband_hiss_but_keeps_cw_tone() {
-        let mut unfiltered = Detector::new(8000, 600.0, 0.01, 64);
-        let mut filtered = Detector::new(8000, 600.0, 0.01, 64);
+        let mut unfiltered = Detector::new(8000, 600.0, 0.01);
+        let mut filtered = Detector::new(8000, 600.0, 0.01);
         filtered.set_noise_filter(true);
         let mut seed = 0x1234_5678u32;
         let mut raw_hits = 0;
@@ -292,11 +377,8 @@ mod tests {
                 signal_hits += usize::from(filtered.process(&tone_and_noise).1);
             }
         }
-        assert!(raw_hits > 100);
-        assert!(
-            filtered_hits * 10 < raw_hits,
-            "{filtered_hits} vs {raw_hits}"
-        );
+        assert!(raw_hits < 20, "too many noise detections: {raw_hits}");
+        assert!(filtered_hits <= raw_hits, "{filtered_hits} vs {raw_hits}");
         assert!(signal_hits > 95, "only {signal_hits} tone blocks detected");
     }
 
@@ -323,6 +405,54 @@ mod tests {
         sample(false, 0.888);
         sample(false, 1.1);
         assert_eq!(result, "E T");
+    }
+
+    #[test]
+    fn rejected_impulse_does_not_create_a_word_or_change_speed() {
+        let mut decoder = Decoder::new(20.0);
+        let mut output = String::new();
+        for (tone, time) in [
+            (true, 0.1), (true, 0.108), (false, 0.108), (false, 0.116),
+            (false, 0.8), (true, 0.9), (true, 0.908), (false, 0.96),
+            (false, 0.968), (false, 1.2),
+        ] {
+            output.extend(decoder.update(tone, time).into_iter().map(|item| item.character));
+        }
+        assert_eq!(output, "E");
+        assert!((18..=22).contains(&decoder.wpm()));
+    }
+
+    #[test]
+    fn rejected_impulse_does_not_split_a_word_gap() {
+        let mut decoder = Decoder::new(20.0);
+        let mut output = String::new();
+        for (tone, time) in [
+            (true, 0.1), (true, 0.108), (false, 0.16), (false, 0.168),
+            (false, 0.35), (true, 0.36), (true, 0.368), (false, 0.368),
+            (false, 0.376), (true, 0.55), (true, 0.558), (false, 0.61),
+            (false, 0.618), (false, 0.8),
+        ] {
+            output.extend(decoder.update(tone, time).into_iter().map(|item| item.character));
+        }
+        assert_eq!(output, "E E");
+    }
+
+    #[test]
+    fn acquires_fast_single_dit_letters_from_slower_initial_speed() {
+        let mut decoder = Decoder::new(20.0);
+        let mut output = String::new();
+        let dot = 0.03;
+        for index in 0..4 {
+            let start = 0.2 + index as f64 * dot * 4.0;
+            for (tone, time) in [
+                (true, start), (true, start + 0.008),
+                (false, start + dot), (false, start + dot + 0.008),
+            ] {
+                output.extend(decoder.update(tone, time).into_iter().map(|item| item.character));
+            }
+        }
+        output.extend(decoder.update(false, 1.0).into_iter().map(|item| item.character));
+        assert_eq!(output, "EEEE");
     }
 
     #[test]

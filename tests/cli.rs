@@ -47,6 +47,109 @@ fn audio(rate: u32, wpm: f64) -> Vec<u8> {
     pcm
 }
 
+fn synthetic_cw(
+    wpm: f64,
+    noise: f64,
+    interferer: f64,
+    frequency: f64,
+    jitter: f64,
+    mut seed: u32,
+) -> Vec<u8> {
+    let codes = [
+        ('C', "-.-."), ('Q', "--.-"), ('T', "-"), ('E', "."), ('S', "..."),
+        ('D', "-.."), ('I', ".."), ('Z', "--.."), ('1', ".----"),
+        ('A', ".-"), ('B', "-..."), ('5', "....."), ('9', "----."),
+    ];
+    let rate = 8000;
+    let dot = (rate as f64 * 1.2 / wpm).round() as usize;
+    let mut samples = Vec::new();
+    let mut position = 0usize;
+    let mut segment = |tone: bool, units: usize| {
+        let length = if jitter > 0.0 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let variation = f64::from(seed >> 16) / 65535.0 * 2.0 - 1.0;
+            (dot as f64 * units as f64 * (1.0 + jitter * variation)).round() as usize
+        } else {
+            dot * units
+        };
+        for _ in 0..length {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let random = f64::from(seed >> 16) / 65535.0 * 2.0 - 1.0;
+            let signal = if tone {
+                0.2 * (2.0 * PI * frequency * position as f64 / rate as f64).sin()
+            } else {
+                0.0
+            };
+            let qrm = interferer * (2.0 * PI * 700.0 * position as f64 / rate as f64).sin();
+            let sample = ((signal + qrm + noise * random) * 32767.0)
+                .clamp(-32768.0, 32767.0) as i16;
+            samples.extend_from_slice(&sample.to_le_bytes());
+            position += 1;
+        }
+    };
+    segment(false, 10);
+    let words = ["CQ", "TEST", "DE", "IZ1ABC", "599"];
+    for (word_index, word) in words.iter().enumerate() {
+        for (char_index, character) in word.chars().enumerate() {
+            let code = codes.iter().find(|(c, _)| *c == character).unwrap().1;
+            for (symbol_index, symbol) in code.chars().enumerate() {
+                if symbol_index > 0 {
+                    segment(false, 1);
+                }
+                segment(true, if symbol == '.' { 1 } else { 3 });
+            }
+            if char_index + 1 < word.len() {
+                segment(false, 3);
+            }
+        }
+        segment(false, if word_index + 1 < words.len() { 7 } else { 10 });
+    }
+    samples
+}
+
+#[test]
+fn decoder_handles_speed_mismatch_noise_and_adjacent_signal() {
+    for (wpm, initial_wpm, noise, interferer, frequency, jitter, seed) in [
+        (5.0, "20", 0.0, 0.0, 600.0, 0.0, 0x1234_5678),
+        (10.0, "20", 0.0, 0.0, 600.0, 0.0, 0x1234_5678),
+        (40.0, "20", 0.0, 0.0, 600.0, 0.0, 0x1234_5678),
+        (20.0, "20", 0.14, 0.0, 600.0, 0.0, 0x1234_5678),
+        (20.0, "20", 0.0, 0.15, 600.0, 0.0, 0x1234_5678),
+        (60.0, "60", 0.0, 0.0, 600.0, 0.0, 0x1234_5678),
+        (40.0, "20", 0.10, 0.0, 600.0, 0.12, 123),
+        (20.0, "20", 0.0, 0.0, 660.0, 0.10, 123),
+        (20.0, "20", 0.06, 0.0, 520.0, 0.05, 123),
+        (20.0, "20", 0.06, 0.0, 680.0, 0.05, 123),
+        (60.0, "60", 0.0, 0.0, 600.0, 0.12, 123),
+    ] {
+        let output = run_with_input(
+            &["--stdin", "--frequency", "600", "--wpm", initial_wpm],
+            &synthetic_cw(wpm, noise, interferer, frequency, jitter, seed),
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "CQ TEST DE IZ1ABC 599",
+            "signal {wpm} WPM, initial {initial_wpm}, noise {noise}, interferer {interferer}, frequency {frequency}, jitter {jitter}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[test]
+fn decoder_tracks_speed_changes_between_words() {
+    let mut input = Vec::new();
+    for speed in [20.0, 40.0, 10.0, 30.0] {
+        input.extend(synthetic_cw(speed, 0.0, 0.0, 600.0, 0.0, 123));
+    }
+    let output = run_with_input(&["--stdin", "--frequency", "600", "--wpm", "20"], &input);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "CQ TEST DE IZ1ABC 599 CQ TEST DE IZ1ABC 599 CQ TEST DE IZ1ABC 599 CQ TEST DE IZ1ABC 599"
+    );
+}
+
 fn run_with_input(args: &[&str], input: &[u8]) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
         .args(args)
@@ -86,6 +189,13 @@ fn status_does_not_change_decoded_output() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "SOS SOS");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Livello:"));
     assert!(!output.stderr.contains(&b'\r'));
+}
+
+#[test]
+fn rigctld_connection_errors_are_reported() {
+    let output = run_with_input(&["--stdin", "--rigctld", "not-an-address"], &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--rigctld"));
 }
 
 #[test]
@@ -359,7 +469,7 @@ fn ollama_corrects_decoded_audio_instead_of_printing_raw_text() {
     );
     assert_eq!(output.stdout, b"CQ CQ");
     let status = String::from_utf8_lossy(&output.stderr);
-    assert!(status.contains('\u{1f9e0}'));
+    assert!(status.contains('\u{1f4a1}'));
     assert!(!status.contains("Ollama:"));
 }
 
@@ -538,7 +648,7 @@ fn ollama_reports_unchanged_response() {
     server.join().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"SOS SOS");
-    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f9e0}'));
+    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f4a1}'));
 }
 
 #[test]
@@ -560,7 +670,7 @@ fn ollama_errors_are_reported() {
     server.join().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Ollama"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f9e0}'));
+    assert!(String::from_utf8_lossy(&output.stderr).contains('\u{1f4a1}'));
 }
 
 #[test]

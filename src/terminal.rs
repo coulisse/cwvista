@@ -8,13 +8,28 @@ use crate::correction::{Phase, Status};
 use unicode_width::UnicodeWidthChar;
 
 const HISTORY_LIMIT: usize = 100_000;
-const BRAIN_HOLD: Duration = Duration::from_secs(2);
+const IDEA_HOLD: Duration = Duration::from_secs(2);
 const PEAK_HOLD: Duration = Duration::from_secs(2);
 const METER_WIDTH: usize = 16;
 const METER_FALL_DB_PER_SECOND: f64 = 30.0;
 const METER_FLOOR: f64 = 0.001;
 const PEAK_STYLE: &str = "\x1b[1;95;48;5;237m";
 const CALLSIGN_ROWS: usize = 3;
+
+pub fn format_radio_frequency(hz: u64) -> String {
+    let digits = hz.to_string();
+    if digits.len() == 1 {
+        return "0".into();
+    }
+    let mut formatted = String::new();
+    for (index, digit) in digits.chars().enumerate().take(digits.len() - 1) {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            formatted.push('.');
+        }
+        formatted.push(digit);
+    }
+    formatted
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextStyle {
@@ -49,20 +64,21 @@ pub struct Display {
     peak_until: Option<Instant>,
     wpm: u32,
     frequency: f64,
+    radio_frequency: Option<Option<u64>>,
     ollama: Option<Status>,
-    brain_until: Option<Instant>,
+    idea_until: Option<Instant>,
     noise_filter: bool,
     callsigns_enabled: bool,
     callsigns: Option<Database>,
     callsign_marks: Vec<bool>,
     callsign_info: String,
     recent_callsigns: Vec<(String, String)>,
-    callsign_known: Vec<String>,
     callsign_corrections: Vec<(String, String)>,
     callsign_error: Option<String>,
     last_character: Option<Instant>,
     word_complete: bool,
     input: Option<String>,
+    input_cursor: usize,
     input_error: Option<String>,
     transmitting: bool,
 }
@@ -78,20 +94,21 @@ impl Display {
             peak_until: None,
             wpm: 0,
             frequency,
+            radio_frequency: None,
             ollama: ollama.then(Status::new),
-            brain_until: None,
+            idea_until: None,
             noise_filter: false,
             callsigns_enabled: false,
             callsigns: None,
             callsign_marks: Vec::new(),
             callsign_info: String::new(),
             recent_callsigns: Vec::new(),
-            callsign_known: Vec::new(),
             callsign_corrections: Vec::new(),
             callsign_error: None,
             last_character: None,
             word_complete: false,
             input: None,
+            input_cursor: 0,
             input_error: None,
             transmitting: false,
         }
@@ -101,8 +118,9 @@ impl Display {
         self.input = Some(String::new());
     }
 
-    pub fn input(&mut self, input: &str, error: Option<String>) -> io::Result<()> {
+    pub fn input(&mut self, input: &str, cursor: usize, error: Option<String>) -> io::Result<()> {
         self.input = Some(input.to_owned());
+        self.input_cursor = cursor;
         self.input_error = error;
         self.draw()
     }
@@ -191,14 +209,18 @@ impl Display {
             while end < text.len() && is_token(text[end].1) {
                 end += 1;
             }
-            if (end < text.len() || self.word_complete)
-                && !text[start..end]
-                    .iter()
-                    .any(|entry| entry.2 == TextStyle::Pending)
-            {
+            if end < text.len() || self.word_complete {
                 let token: String = text[start..end].iter().map(|entry| entry.1).collect();
-                if let Some(entity) = database.lookup(&token) {
-                    self.callsign_marks[start..end].fill(true);
+                let pending = text[start..end]
+                    .iter()
+                    .any(|entry| entry.2 == TextStyle::Pending);
+                let already_shown = self.recent_callsigns.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case(&token)
+                });
+                if let Some(entity) = database.lookup(&token).filter(|_| !pending || already_shown) {
+                    if !pending {
+                        self.callsign_marks[start..end].fill(true);
+                    }
                     let longitude = entity
                         .longitude
                         .parse::<f64>()
@@ -220,81 +242,27 @@ impl Display {
                         longitude,
                         utc
                     );
-                    if !active
-                        .iter()
-                        .any(|(previous, _): &(String, String)| {
-                            previous.eq_ignore_ascii_case(&token)
-                        })
-                    {
-                        active.push((token, info));
+                    active.retain(|(previous, _): &(String, String)| {
+                        !previous.eq_ignore_ascii_case(&token)
+                    });
+                    active.push((token, info));
+                    if active.len() > CALLSIGN_ROWS {
+                        active.remove(0);
                     }
                 }
             }
             start = end;
         }
-        let mut slots = Vec::new();
-        let mut used_active = vec![false; active.len()];
-        let mut corrected = Vec::new();
-        let old_slots = std::mem::take(&mut self.recent_callsigns);
-        let known = std::mem::take(&mut self.callsign_known);
-        for (old_name, old_info) in old_slots {
-            let target = self
-                .callsign_corrections
-                .iter()
-                .find(|(old, _)| old.eq_ignore_ascii_case(&old_name))
-                .map(|(_, new)| new.clone())
-                .unwrap_or(old_name.clone());
-            if let Some(index) = active.iter().position(|(name, _)| {
-                name.eq_ignore_ascii_case(&target)
-            }) {
-                slots.push(active[index].clone());
-                used_active[index] = true;
-                if target != old_name {
-                    corrected.push((old_name, target));
-                }
-            } else if !self
-                .callsign_corrections
-                .iter()
-                .any(|(old, _)| old.eq_ignore_ascii_case(&old_name))
-            {
-                slots.push((old_name, old_info));
-            }
-        }
-        for (index, entry) in active.iter().enumerate() {
-            let is_known = known.iter().any(|name| {
-                name.eq_ignore_ascii_case(&entry.0)
-            });
-            if !used_active[index] && !is_known {
-                slots.push(entry.clone());
-            }
-        }
+        let mut slots = std::mem::take(&mut self.recent_callsigns);
+        slots.retain(|(name, _)| {
+            !active.iter().any(|(active_name, _)| name.eq_ignore_ascii_case(active_name))
+                && !self.callsign_corrections.iter().any(|(old, _)| name.eq_ignore_ascii_case(old))
+        });
+        slots.extend(active);
         if slots.len() > CALLSIGN_ROWS {
             slots.drain(..slots.len() - CALLSIGN_ROWS);
         }
-        let mut known = known;
-        for (name, _) in &active {
-            if !known.iter().any(|known_name| {
-                known_name.eq_ignore_ascii_case(name)
-            }) {
-                known.push(name.clone());
-            }
-        }
-        for (old_name, new_name) in &corrected {
-            if let Some(index) = known.iter().position(|name| {
-                name.eq_ignore_ascii_case(old_name)
-            }) {
-                known[index] = new_name.clone();
-            }
-        }
-        self.callsign_corrections.retain(|(old, new)| {
-            !corrected
-                .iter()
-                .any(|(corrected_old, corrected_new)| {
-                    old.eq_ignore_ascii_case(corrected_old)
-                        && new.eq_ignore_ascii_case(corrected_new)
-                })
-        });
-        self.callsign_known = known;
+        self.callsign_corrections.clear();
         self.recent_callsigns = slots;
         self.callsign_info = if self.recent_callsigns.is_empty() {
             "Waiting for callsigns...".into()
@@ -457,6 +425,14 @@ impl Display {
         self.draw()
     }
 
+    pub fn set_radio_frequency(&mut self, frequency: Option<u64>) {
+        self.radio_frequency = Some(frequency);
+    }
+
+    pub fn redraw(&self) -> io::Result<()> {
+        self.draw()
+    }
+
     pub fn noise_filter(&mut self, enabled: bool) -> io::Result<()> {
         self.noise_filter = enabled;
         self.draw()
@@ -468,33 +444,33 @@ impl Display {
     }
 
     fn update_ollama_status(&mut self, status: Status, now: Instant) {
-        self.brain_until = if status.phase == Phase::Ready
+        self.idea_until = if status.phase == Phase::Ready
             && self
                 .ollama
                 .is_some_and(|previous| previous.phase == Phase::Working)
         {
-            Some(now + BRAIN_HOLD)
+            Some(now + IDEA_HOLD)
         } else {
             None
         };
         self.ollama = Some(status);
     }
 
-    pub fn refresh_brain(&mut self) -> io::Result<bool> {
-        if let Some(until) = self.brain_until {
+    pub fn refresh_idea(&mut self) -> io::Result<bool> {
+        if let Some(until) = self.idea_until {
             if Instant::now() < until {
                 return Ok(true);
             }
-            self.brain_until = None;
+            self.idea_until = None;
             self.draw()?;
         }
         Ok(false)
     }
 
-    fn brain_visible(&self, now: Instant) -> bool {
+    fn idea_visible(&self, now: Instant) -> bool {
         self.ollama
             .is_some_and(|status| status.phase == Phase::Working)
-            || self.brain_until.is_some_and(|until| now < until)
+            || self.idea_until.is_some_and(|until| now < until)
     }
 
     fn draw(&self) -> io::Result<()> {
@@ -514,16 +490,13 @@ impl Display {
             0
         };
         let height = rows.saturating_sub(1 + info_rows + input_rows).max(1);
-        let brain = self.brain_visible(Instant::now()) && columns >= 2;
-        let status_limit = if brain {
-            columns.saturating_sub(3)
-        } else {
-            width
-        };
+        let idea = self.idea_visible(Instant::now()) && width >= 3;
+        let status_limit = width;
         write!(output, "\x1b[H\x1b[2J")?;
         if columns < 60 {
             let status = format!(
-                "{}Freq: {} Hz  NR: {}  WPM: {}  ",
+                "{}{}{}{}: {} Hz NR: {} WPM: {}  ",
+                if idea { "\u{1f4a1} " } else { "" },
                 if self.ollama.is_some_and(|s| {
                     matches!(s.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
                 }) {
@@ -531,6 +504,13 @@ impl Display {
                 } else {
                     ""
                 },
+                self.radio_frequency
+                    .map(|value| match value {
+                        Some(hz) => format!("RF: {}  ", format_radio_frequency(hz)),
+                        None => "RF: ?  ".to_owned(),
+                    })
+                    .unwrap_or_default(),
+                if self.radio_frequency.is_some() { "Tone" } else { "Freq" },
                 self.frequency,
                 if self.noise_filter { "ON " } else { "OFF" },
                 self.wpm,
@@ -549,14 +529,25 @@ impl Display {
             write_meter(&mut line, self.level, self.peak)?;
         } else {
             let mut status = StatusLine::new(output, status_limit);
-            status.write(" CW ", "\x1b[1;36m")?;
+            status.write(if idea { " \u{1f4a1} " } else { "    " }, "\x1b[1;36m")?;
             if self.ollama.is_some_and(|s| {
                 matches!(s.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
             }) {
                 status.write("│ Ollama! ", "\x1b[1;91m")?;
             }
             status.write("│ ", "\x1b[2m")?;
-            status.write("Freq ", "\x1b[2m")?;
+            if let Some(frequency) = self.radio_frequency {
+                status.write("RF ", "\x1b[2m")?;
+                status.write(
+                    &frequency.map(format_radio_frequency).unwrap_or_else(|| "?".into()),
+                    "\x1b[1m",
+                )?;
+                status.write(" │ ", "\x1b[2m")?;
+            }
+            status.write(
+                if self.radio_frequency.is_some() { "Tone " } else { "Freq " },
+                "\x1b[2m",
+            )?;
             status.write(&format!("{} Hz", self.frequency), "\x1b[1m")?;
             status.write(" │ NR ", "\x1b[2m")?;
             status.write(
@@ -577,9 +568,6 @@ impl Display {
             }
             status.write(" │ ", "\x1b[2m")?;
             write_meter(&mut status, self.level, self.peak)?;
-        }
-        if brain {
-            write!(output, "\x1b[{}G\u{1f9e0}", columns - 1)?;
         }
         for index in 0..info_rows {
             write!(output, "\x1b[{};1H", index + 2)?;
@@ -690,8 +678,12 @@ impl Display {
                 }
                 write!(output, "\x1b[0m")?;
             } else if let Some(input) = &self.input {
-                let skip = input.len().saturating_sub(available);
-                write!(output, "{}", &input[skip..])?;
+                let cursor = self.input_cursor.min(input.len());
+                let skip = cursor.saturating_sub(available.saturating_sub(1));
+                let end = (skip + available).min(input.len());
+                write!(output, "{}", &input[skip..end])?;
+                let column = (prompt.len() + cursor - skip + 1).min(columns.max(1));
+                write!(output, "\x1b[{rows};{column}H")?;
             }
         }
         Ok(())
@@ -915,6 +907,21 @@ mod tests {
     }
 
     #[test]
+    fn input_cursor_remains_visible_when_text_scrolls() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_input();
+        display.input = Some("ABCDEFGHIJ".into());
+        for (cursor, visible, column) in [(0, "ABCDEFG", 5), (5, "ABCDEFG", 10), (10, "EFGHIJ", 11)] {
+            display.input_cursor = cursor;
+            let mut output = Vec::new();
+            display.render(&mut output, 12, 4).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains(&format!("TX> \x1b[0m{visible}")));
+            assert!(output.ends_with(&format!("\x1b[4;{column}H")));
+        }
+    }
+
+    #[test]
     fn transmit_starts_and_ends_on_separate_lines() {
         let mut display = Display::new(false, 600.0);
         display.enable_input();
@@ -1011,11 +1018,11 @@ mod tests {
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(&display), ["IZ1BBB", "IZ1CCC", "IZ1DDD"]);
+        assert_eq!(names(&display), ["IZ1CCC", "IZ1BBB", "IZ1DDD"]);
         let mut bytes = Vec::new();
         display.render(&mut bytes, 120, 8).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
-        for (row, name) in [(2, "IZ1BBB"), (3, "IZ1CCC"), (4, "IZ1DDD")] {
+        for (row, name) in [(2, "IZ1CCC"), (3, "IZ1BBB"), (4, "IZ1DDD")] {
             assert!(rendered.contains(&format!("\x1b[{row};1H\x1b[2m{name}")));
         }
         assert!(rendered.contains("\x1b[5;1H"));
@@ -1023,10 +1030,61 @@ mod tests {
         let start = text.find("IZ1DDD").unwrap() as u64;
         assert!(display.mark_pending(start, start + 6));
         display.update_callsigns();
-        assert_eq!(names(&display), ["IZ1BBB", "IZ1CCC", "IZ1DDD"]);
+        assert_eq!(names(&display), ["IZ1CCC", "IZ1BBB", "IZ1DDD"]);
         assert!(display.replace_text(start, start + 6, "IZ1EEE"));
         display.update_callsigns();
-        assert_eq!(names(&display), ["IZ1BBB", "IZ1CCC", "IZ1EEE"]);
+        assert_eq!(names(&display), ["IZ1CCC", "IZ1BBB", "IZ1EEE"]);
+    }
+
+    #[test]
+    fn repeated_callsign_reappears_and_moves_to_newest_row() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse(
+            "India:22:41:AS:20:-77:-5.5:VU:VU;Italy:15:28:EU:42:-12:-1:I:IZ;",
+        ).unwrap());
+        let mut source = 0;
+        let mut append = |display: &mut Display, text: &str| {
+            for c in text.chars() {
+                display.text.push_back((source, c, TextStyle::Normal));
+                source += 1;
+            }
+            display.update_callsigns();
+        };
+        let names = |display: &Display| {
+            display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" ")
+        };
+
+        append(&mut display, "VU2REC IZ1AAA IZ1BBB IZ1CCC ");
+        assert_eq!(names(&display), "IZ1AAA IZ1BBB IZ1CCC");
+        append(&mut display, "VU2REC ");
+        assert_eq!(names(&display), "IZ1BBB IZ1CCC VU2REC");
+        assert!(display.callsign_marks[display.text.len() - 7..display.text.len() - 1]
+            .iter().all(|marked| *marked));
+        display.update_callsigns();
+        assert_eq!(names(&display), "IZ1BBB IZ1CCC VU2REC");
+        append(&mut display, "IZ1BBB ");
+        assert_eq!(names(&display), "IZ1CCC VU2REC IZ1BBB");
+    }
+
+    #[test]
+    fn correction_preserves_its_position_among_other_callsigns() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        let text = "IZ1AAA IZ1BBB IZ1CCC ";
+        display.text.extend(text.chars().enumerate().map(|(i, c)| (i as u64, c, TextStyle::Normal)));
+        display.update_callsigns();
+        let start = text.find("IZ1BBB").unwrap() as u64;
+        assert!(display.mark_pending(start, start + 6));
+        display.update_callsigns();
+        assert!(display.replace_text(start, start + 6, "IZ1DDD"));
+        display.update_callsigns();
+        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["IZ1AAA", "IZ1DDD", "IZ1CCC"]);
+        display.update_callsigns();
+        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["IZ1AAA", "IZ1DDD", "IZ1CCC"]);
     }
 
     #[test]
@@ -1257,46 +1315,78 @@ mod tests {
     }
 
     #[test]
-    fn brain_is_right_aligned_and_visible_after_completion() {
+    fn idea_replaces_cw_and_is_visible_after_completion() {
         let mut display = Display::new(true, 600.0);
         let now = Instant::now();
         let mut bytes = Vec::new();
         display.render(&mut bytes, 80, 3).unwrap();
-        assert!(!String::from_utf8(bytes).unwrap().contains('\u{1f9e0}'));
+        assert!(!String::from_utf8(bytes).unwrap().contains('\u{1f4a1}'));
         display.update_ollama_status(
             Status {
                 phase: Phase::Working,
             },
             now,
         );
-        let mut bytes = Vec::new();
-        display.render(&mut bytes, 80, 3).unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("\x1b[79G\u{1f9e0}\x1b[2;1H"));
-        assert!(!text.contains("Ollama"));
+        for width in [23, 80] {
+            let mut bytes = Vec::new();
+            display.render(&mut bytes, width, 3).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            let status = text.split("\x1b[2;1H").next().unwrap();
+            assert_eq!(status.matches('\u{1f4a1}').count(), 1);
+            assert!(status.find('\u{1f4a1}').unwrap() < status.find("Freq").unwrap());
+            assert!(!status.contains(" CW "));
+            assert!(!status.contains("Ollama"));
+        }
         display.update_ollama_status(
             Status {
                 phase: Phase::Ready,
             },
             now,
         );
-        assert!(display.brain_visible(now + Duration::from_secs(1)));
-        assert!(!display.brain_visible(now + BRAIN_HOLD));
+        assert!(display.idea_visible(now + Duration::from_secs(1)));
+        assert!(!display.idea_visible(now + IDEA_HOLD));
         display.update_ollama_status(
             Status {
                 phase: Phase::Working,
             },
             now + Duration::from_secs(1),
         );
-        assert!(display.brain_visible(now + Duration::from_secs(3)));
+        assert!(display.idea_visible(now + Duration::from_secs(3)));
         display.update_ollama_status(
             Status {
                 phase: Phase::Ready,
             },
             now + Duration::from_secs(3),
         );
-        assert!(display.brain_visible(now + Duration::from_secs(4)));
-        assert!(!display.brain_visible(now + Duration::from_secs(5)));
+        assert!(display.idea_visible(now + Duration::from_secs(4)));
+        assert!(!display.idea_visible(now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn radio_status_distinguishes_rf_from_audio_tone() {
+        let mut display = Display::new(false, 600.0);
+        display.set_radio_frequency(Some(28049100));
+        for width in [50, 100] {
+            let mut output = Vec::new();
+            display.render(&mut output, width, 3).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains("28.049.10"));
+            assert!(text.contains("Tone"));
+            assert!(text.contains("600 Hz"));
+        }
+        display.set_radio_frequency(None);
+        let mut output = Vec::new();
+        display.render(&mut output, 50, 3).unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("RF: ?"));
+    }
+
+    #[test]
+    fn radio_frequency_groups_hertz_and_omits_last_digit() {
+        assert_eq!(format_radio_frequency(28_049_100), "28.049.10");
+        assert_eq!(format_radio_frequency(14_074_129), "14.074.12");
+        assert_eq!(format_radio_frequency(1_000), "1.00");
+        assert_eq!(format_radio_frequency(999), "99");
+        assert_eq!(format_radio_frequency(9), "0");
     }
 
     #[test]
@@ -1314,7 +1404,7 @@ mod tests {
         display.render(&mut bytes, 23, 3).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("NR: ON"));
-        assert!(text.contains("\x1b[22G\u{1f9e0}\x1b[2;1H"));
+        assert!(text.starts_with("\x1b[H\x1b[2J\u{1f4a1} "));
     }
 
     #[test]
@@ -1435,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_status_has_colored_meter_and_fits_before_brain() {
+    fn wide_status_has_colored_meter_and_fits_with_idea() {
         let mut display = Display::new(true, 600.0);
         display.update_level(1.0, 1.0, Instant::now());
         display.update_ollama_status(
@@ -1447,14 +1537,13 @@ mod tests {
         let mut bytes = Vec::new();
         display.render(&mut bytes, 60, 3).unwrap();
         let output = String::from_utf8(bytes).unwrap();
-        assert!(output.contains("\x1b[1;36m CW \x1b[0m"));
+        assert!(output.contains("\x1b[1;36m \u{1f4a1} \x1b[0m"));
         assert!(output.contains("\x1b[1;32;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;33;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;31;48;5;237m█\x1b[0m"));
-        assert!(output.contains("\x1b[59G\u{1f9e0}\x1b[2;1H"));
 
         let status = output
-            .split("\x1b[59G")
+            .split("\x1b[2;1H")
             .next()
             .unwrap()
             .strip_prefix("\x1b[H\x1b[2J")
@@ -1470,6 +1559,6 @@ mod tests {
                 visible += character.width().unwrap_or(0);
             }
         }
-        assert!(visible <= 57);
+        assert!(visible <= 59);
     }
 }
