@@ -170,7 +170,7 @@ impl Corrector {
             "keep_alive": "10m",
             "options": {
                 "temperature": 0, "top_p": 0.1, "repeat_penalty": 1.2,
-                "num_ctx": 512, "num_predict": 64
+                "num_ctx": 2048, "num_predict": 64
             }
         });
         let model_name = self.model.rsplit('/').next().unwrap_or(&self.model);

@@ -43,6 +43,7 @@ Ctrl-C arresta la cattura. `--help` elenca tutte le opzioni.
 | `--rigctld IP:PORTA` | Abilita radio Hamlib tramite server rigctld | disattivato |
 | `--status` | Mostra frequenza, filtro, livello e WPM | disattivato |
 | `--callsigns` | Evidenzia nominativi plausibili e mostra dati DXCC | disattivato |
+| `--mycallsign CALL` | Esclude il proprio nominativo dalla lista CTY | non impostato |
 | `--ollama` | Abilita la correzione locale | disattivato |
 | `--ollama-model NOME` | Modello Ollama installato | `qwen2.5:0.5b` |
 | `--ollama-port N` | Porta locale Ollama, da 1 a 65535 | `11434` |
@@ -56,6 +57,7 @@ Ctrl-C arresta la cattura. `--help` elenca tutte le opzioni.
 ./target/release/cwvista --help
 ./target/release/cwvista --status
 ./target/release/cwvista --status --callsigns
+./target/release/cwvista --status --callsigns --mycallsign IZ1ABC
 
 # Dispositivo, frequenza, soglia e velocita iniziale
 ./target/release/cwvista --device hw:1,0 --frequency 700 --threshold 0.02 --wpm 25 --status
@@ -87,14 +89,22 @@ blocca la decodifica.
 
 Su un terminale condiviso da stdout e stderr, tre righe sotto lo stato mostrano
 i tre nominativi distinti piu recenti, con il piu recente in basso, con entita DXCC,
-continente, zone CQ e ITU, coordinate e scostamento UTC indicativi. Nei
-terminali con meno di cinque righe lo spazio si riduce per conservare una riga
-di testo. Le coordinate usano longitudine
+continente, zone CQ e ITU, coordinate e scostamento UTC indicativi. Una riga
+separa i nominativi dal testo RX/TX. Nei terminali molto piccoli lo spazio dei
+nominativi si riduce e il separatore viene omesso se necessario, per conservare
+una riga di testo. Le coordinate usano longitudine
 positiva verso est. Si tratta dei dati associati al prefisso, non
 necessariamente della posizione effettiva della stazione; UTC non considera
 automaticamente l'ora legale. I prefissi portatili e le eccezioni esatte CTY
 vengono riconosciuti; `/MM` e `/AM` non vengono attribuiti a una nazione.
 Una nuova occorrenza di un nominativo gia visto lo riporta nella riga in basso.
+Nelle righe CTY i nominativi sono evidenziati in verde e i dettagli restano
+chiari; eventuali errori CTY sono evidenziati in rosso.
+La lista contiene solo i nominativi ricevuti, non quelli trasmessi.
+Con `--mycallsign` si indica il proprio nominativo base: viene escluso dal
+riconoscimento CTY, anche con prefissi o suffissi portatili separati da `/`,
+ma rimane nel testo ricevuto o trasmesso e appare nella barra di stato.
+L'opzione non attiva `--callsigns`.
 
 Un nominativo completo e plausibile con prefisso noto appare verde; l'ultima
 parola viene considerata completa dopo due secondi di inattivita o a fine
@@ -113,6 +123,12 @@ decadimento riguarda solo la visualizzazione, non la decodifica;
 lo stato reindirizzato rimane testuale. Sui terminali piu
 ampi la riga di stato evidenzia frequenza, filtro e WPM, e colora la barra
 dal verde al giallo e al rosso; sui terminali stretti usa una versione compatta.
+Quando c'e spazio, sotto lo stato il grafico compatto `SIGNAL` mostra rettangoli
+affiancati per il livello medio del tono nel tempo, con campioni di circa 100 ms
+e fino a 6,4 secondi di storia. Il livello corrente e il picco sono mostrati
+prima dello storico. La scala e logaritmica come la barra; gli intervalli tra
+campioni vengono interpolati e non mostrano quindi l'andamento reale durante
+eventuali interruzioni. Nei terminali piccoli il grafico viene nascosto.
 
 La frequenza iniziale e 600 Hz, la frequenza di campionamento e 8000 Hz.
 Regolare `--frequency` sul tono e, se necessario, `--threshold` (ampiezza
@@ -141,7 +157,8 @@ elimina interferenze sulla stessa frequenza.
 ## Trasmissione Morse
 
 Con acquisizione interattiva e stdin, stdout e stderr sullo stesso terminale
-in primo piano, la riga in basso mostra `TX> ` per scrivere il messaggio. Invio
+in primo piano, la console `TRANSMIT` in basso permette di scrivere il messaggio;
+sui terminali piccoli usa il prompt compatto `TX❯`. Invio
 avvia la trasmissione, Backspace cancella l'ultimo carattere; massimo 512
 caratteri. Sono ammessi caratteri ASCII presenti nell'alfabeto Morse del
 programma, oltre a `=`, `+` e `-`. I caratteri non supportati vengono segnalati prima dell'invio.
@@ -178,7 +195,11 @@ Il dispositivo e la velocita sono esempi: usare quelli configurati nella radio.
 non esporlo su reti non fidate.
 
 La barra mostra `RF` (frequenza VFO riportata dalla radio) e `Tone` (tono audio
-del decoder). La frequenza RF usa punti per le migliaia e nasconde l'ultima
+del decoder). Dopo la frequenza, lo S-meter usa `STRENGTH` di Hamlib,
+aggiornato circa ogni secondo: sotto S9 mostra un valore S approssimato a passi
+di 6 dB, sopra S9 mostra i dB aggiuntivi. `S--` indica che la lettura non e
+supportata, `S?` che non e disponibile. Dipende dalla radio e dalla calibrazione
+del backend; e distinto dal livello del tono audio. La frequenza RF usa punti per le migliaia e nasconde l'ultima
 cifra degli Hz, senza arrotondare: 28049100 Hz appare come `28.049.10`.
 Non calcola eventuali offset RIT/XIT o la frequenza TX in split.
 Se la lettura fallisce mostra `RF ?` e segnala l'errore.
@@ -236,8 +257,9 @@ ollama pull qwen2.5:3b
 ```
 
 Sostituisci il nome in `--ollama-model` per scegliere un altro modello.
-Tutte le richieste usano `temperature: 0`, `top_p: 0.1` e
-`repeat_penalty: 1.0`; per Qwen3 viene disattivata anche la modalita thinking.
+Tutte le richieste usano `temperature: 0`, `top_p: 0.1`,
+`repeat_penalty: 1.2` e un contesto di 2048 token, per lasciare spazio al
+prompt; per Qwen3 viene disattivata anche la modalita thinking.
 I modelli piu grandi richiedono piu memoria e possono essere piu lenti: se non
 riescono a tenere il passo, la coda puo riempirsi.
 
@@ -286,6 +308,8 @@ colore.
 Durante una richiesta a Ollama compare 💡 all'inizio della riga di stato; resta
 visibile per due secondi dopo la risposta. Con stdout reindirizzato, `--status`
 scrive 💡 su stderr a ogni richiesta.
+Se la risposta e incompleta o non valida, la lampadina appare su sfondo rosso
+fino alla richiesta successiva; il testo originale viene conservato.
 
 Il modello puo modificare erroneamente parole, nominativi e numeri: verificare
 il risultato, specialmente per i dati radio importanti. Il prompt descrive i

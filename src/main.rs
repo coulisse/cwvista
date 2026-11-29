@@ -36,6 +36,7 @@ Uso: cwvista [opzioni]
   --rigctld IP:PORTA    abilita CAT Hamlib tramite rigctld (CW e frequenza radio)
   --status              mostra frequenza, filtro, livello e WPM
   --callsigns           riconosce nominativi e dati DXCC con database CTY
+  --mycallsign CALL     esclude il proprio nominativo dalla lista CTY
   --ollama              corregge il testo con Ollama locale
   --ollama-model M      modello Ollama (default: qwen2.5:0.5b)
   --ollama-port N       porta locale Ollama 1..65535 (default: 11434)
@@ -64,6 +65,7 @@ struct Config {
     wpm: f64,
     status: bool,
     callsigns: bool,
+    mycallsign: Option<String>,
     ollama: bool,
     ollama_model: String,
     ollama_port: u16,
@@ -83,6 +85,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         wpm: 20.0,
         status: false,
         callsigns: false,
+        mycallsign: None,
         ollama: false,
         ollama_model: "qwen2.5:0.5b".into(),
         ollama_port: 11434,
@@ -100,12 +103,18 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--ollama" => config.ollama = true,
             "--device" | "--output-device" | "--rate" | "--frequency" | "--threshold" | "--wpm"
             | "--ollama-model" | "--ollama-port" | "--ollama-prompt" | "--ollama-debug"
-            | "--rigctld" => {
+            | "--rigctld" | "--mycallsign" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("{arg}: valore mancante"))?;
                 match arg.as_str() {
                     "--device" => config.device = value,
+                    "--mycallsign" => {
+                        if !callsign::plausible_base_callsign(&value) {
+                            return Err("--mycallsign: nominativo base non valido".into());
+                        }
+                        config.mycallsign = Some(value.to_ascii_uppercase());
+                    }
                     "--output-device" => config.output_device = value,
                     "--ollama-model" => config.ollama_model = value,
                     "--ollama-prompt" => config.ollama_prompt = value.into(),
@@ -186,6 +195,35 @@ enum OutputEvent {
     TransmitStart,
     Transmitted(char),
     TransmitEnd,
+}
+
+struct SignalSampler {
+    since: Instant,
+    total: f64,
+    count: usize,
+    samples: Vec<(Instant, f64)>,
+}
+
+impl SignalSampler {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            total: 0.0,
+            count: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, now: Instant, level: f64) {
+        self.total += level;
+        self.count += 1;
+        if now.duration_since(self.since) >= terminal::SIGNAL_INTERVAL {
+            self.samples.push((now, self.total / self.count as f64));
+            self.since = now;
+            self.total = 0.0;
+            self.count = 0;
+        }
+    }
 }
 
 struct Transmission {
@@ -920,6 +958,7 @@ fn run(config: Config) -> io::Result<()> {
         && terminal::shared_terminal()
     {
         let mut display = terminal::Display::new(ollama, config.frequency);
+        display.set_mycallsign(config.mycallsign.clone());
         if rig.is_some() {
             display.set_radio_frequency(radio_frequency);
         }
@@ -944,6 +983,8 @@ fn run(config: Config) -> io::Result<()> {
         let display = display.clone();
         thread::spawn(move || {
             let mut last = radio_frequency;
+            let mut last_strength = terminal::RadioStrength::Unavailable;
+            let mut strength_failed = false;
             if display.is_none() {
                 if let Some(value) = last {
                     eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
@@ -965,11 +1006,33 @@ fn run(config: Config) -> io::Result<()> {
                         None
                     }
                 };
-                if value != last {
+                let strength = if display.is_some() {
+                    match rig.strength() {
+                        Ok(value) => {
+                            strength_failed = false;
+                            terminal::RadioStrength::Measured(value)
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                            strength_failed = false;
+                            terminal::RadioStrength::Unsupported
+                        }
+                        Err(error) => {
+                            if !strength_failed {
+                                eprintln!("cwvista: lettura S-meter radio fallita: {error}");
+                            }
+                            strength_failed = true;
+                            terminal::RadioStrength::Unavailable
+                        }
+                    }
+                } else {
+                    last_strength
+                };
+                if value != last || strength != last_strength {
                     if let Some(display) = &display {
                         match display.lock() {
                             Ok(mut display) => {
                                 display.set_radio_frequency(value);
+                                display.set_radio_strength(strength);
                                 if let Err(error) = display.redraw() {
                                     eprintln!("cwvista: errore visualizzazione radio: {error}");
                                 }
@@ -980,6 +1043,7 @@ fn run(config: Config) -> io::Result<()> {
                         eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
                     }
                     last = value;
+                    last_strength = strength;
                 }
             }
         })
@@ -1249,8 +1313,12 @@ fn run(config: Config) -> io::Result<()> {
     let meter = thread::spawn(move || -> io::Result<()> {
         let mut last_update = Instant::now() - Duration::from_secs(1);
         let mut window_peak = 0.0_f64;
+        let mut signal = SignalSampler::new(Instant::now());
         for level in level_rx {
             window_peak = window_peak.max(level);
+            if display.is_some() {
+                signal.record(Instant::now(), level);
+            }
             let interval = if display.is_some() { 100 } else { 250 };
             if (status || display.is_some())
                 && last_update.elapsed() >= Duration::from_millis(interval)
@@ -1259,7 +1327,8 @@ fn run(config: Config) -> io::Result<()> {
                     display
                         .lock()
                         .map_err(|_| io::Error::other("blocco output danneggiato"))?
-                        .level(level, window_peak)?;
+                        .level(level, window_peak, &signal.samples)?;
+                    signal.samples.clear();
                 } else {
                     let stderr = io::stderr();
                     let mut stderr = stderr.lock();
@@ -1344,6 +1413,20 @@ mod tests {
     use super::*;
     use std::f64::consts::PI;
 
+    #[test]
+    fn signal_sampler_averages_intervals_instead_of_holding_peaks() {
+        let start = Instant::now();
+        let mut sampler = SignalSampler::new(start);
+        sampler.record(start, 0.6);
+        sampler.record(start + Duration::from_millis(50), 0.0);
+        assert!(sampler.samples.is_empty());
+        sampler.record(start + Duration::from_millis(100), 0.0);
+        assert_eq!(sampler.samples.len(), 1);
+        assert!((sampler.samples[0].1 - 0.2).abs() < 1e-12);
+        sampler.record(start + Duration::from_millis(200), 0.0);
+        assert_eq!(sampler.samples[1].1, 0.0);
+    }
+
     struct ToneStream {
         block: usize,
         frequency: Arc<AtomicU64>,
@@ -1361,6 +1444,7 @@ mod tests {
             wpm,
             status: false,
             callsigns: false,
+            mycallsign: None,
             ollama: false,
             ollama_model: String::new(),
             ollama_port: 11434,

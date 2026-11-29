@@ -15,6 +15,29 @@ const METER_FALL_DB_PER_SECOND: f64 = 30.0;
 const METER_FLOOR: f64 = 0.001;
 const PEAK_STYLE: &str = "\x1b[1;95;48;5;237m";
 const CALLSIGN_ROWS: usize = 3;
+pub const SIGNAL_INTERVAL: Duration = Duration::from_millis(100);
+const SIGNAL_SAMPLES: usize = 64;
+const SIGNAL_GRAPH_ROWS: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RadioStrength {
+    Unavailable,
+    Unsupported,
+    Measured(i32),
+}
+
+fn format_radio_strength(strength: RadioStrength) -> String {
+    let value = match strength {
+        RadioStrength::Unavailable => "S?".to_owned(),
+        RadioStrength::Unsupported => "S--".to_owned(),
+        RadioStrength::Measured(db) if db < -48 => "<S1".to_owned(),
+        RadioStrength::Measured(db) if db < 0 => format!("S{}", 9 - (-db + 3) / 6),
+        RadioStrength::Measured(0) => "S9".to_owned(),
+        RadioStrength::Measured(db) if db > 999 => "S9+999+".to_owned(),
+        RadioStrength::Measured(db) => format!("S9+{db}"),
+    };
+    format!("{value:<7}")
+}
 
 pub fn format_radio_frequency(hz: u64) -> String {
     let digits = hz.to_string();
@@ -62,13 +85,16 @@ pub struct Display {
     level_updated_at: Option<Instant>,
     peak: f64,
     peak_until: Option<Instant>,
+    signal_history: VecDeque<(Instant, f64)>,
     wpm: u32,
     frequency: f64,
     radio_frequency: Option<Option<u64>>,
+    radio_strength: RadioStrength,
     ollama: Option<Status>,
     idea_until: Option<Instant>,
     noise_filter: bool,
     callsigns_enabled: bool,
+    mycallsign: Option<String>,
     callsigns: Option<Database>,
     callsign_marks: Vec<bool>,
     callsign_info: String,
@@ -92,13 +118,16 @@ impl Display {
             level_updated_at: None,
             peak: 0.0,
             peak_until: None,
+            signal_history: VecDeque::new(),
             wpm: 0,
             frequency,
             radio_frequency: None,
+            radio_strength: RadioStrength::Unavailable,
             ollama: ollama.then(Status::new),
             idea_until: None,
             noise_filter: false,
             callsigns_enabled: false,
+            mycallsign: None,
             callsigns: None,
             callsign_marks: Vec::new(),
             callsign_info: String::new(),
@@ -175,6 +204,10 @@ impl Display {
         self.callsign_info = "Loading callsign database...".into();
     }
 
+    pub fn set_mycallsign(&mut self, callsign: Option<String>) {
+        self.mycallsign = callsign;
+    }
+
     pub fn callsign_database(&mut self, result: Result<Database, String>) -> io::Result<()> {
         match result {
             Ok(database) => {
@@ -199,18 +232,26 @@ impl Display {
         let text: Vec<_> = self.text.iter().collect();
         let mut active = Vec::new();
         let mut start = 0;
+        let is_token = |entry: &(u64, char, TextStyle)| {
+            entry.2 != TextStyle::Transmitted && (entry.1.is_ascii_alphanumeric() || entry.1 == '/')
+        };
         while start < text.len() {
-            let is_token = |c: char| c.is_ascii_alphanumeric() || c == '/';
-            if !is_token(text[start].1) {
+            if !is_token(text[start]) {
                 start += 1;
                 continue;
             }
             let mut end = start + 1;
-            while end < text.len() && is_token(text[end].1) {
+            while end < text.len() && is_token(text[end]) {
                 end += 1;
             }
             if end < text.len() || self.word_complete {
                 let token: String = text[start..end].iter().map(|entry| entry.1).collect();
+                if self.mycallsign.as_deref().is_some_and(|own| {
+                    token.split('/').any(|part| part.eq_ignore_ascii_case(own))
+                }) {
+                    start = end;
+                    continue;
+                }
                 let pending = text[start..end]
                     .iter()
                     .any(|entry| entry.2 == TextStyle::Pending);
@@ -394,8 +435,14 @@ impl Display {
         changed
     }
 
-    pub fn level(&mut self, level: f64, window_peak: f64) -> io::Result<()> {
+    pub fn level(
+        &mut self,
+        level: f64,
+        window_peak: f64,
+        samples: &[(Instant, f64)],
+    ) -> io::Result<()> {
         self.update_level(level, window_peak, Instant::now());
+        self.update_signal_history(samples);
         if !self.word_complete
             && self
                 .last_character
@@ -405,6 +452,15 @@ impl Display {
             self.update_callsigns();
         }
         self.draw()
+    }
+
+    fn update_signal_history(&mut self, samples: &[(Instant, f64)]) {
+        for &sample in samples {
+            self.signal_history.push_back(sample);
+            if self.signal_history.len() > SIGNAL_SAMPLES {
+                self.signal_history.pop_front();
+            }
+        }
     }
 
     fn update_level(&mut self, level: f64, window_peak: f64, now: Instant) {
@@ -427,6 +483,10 @@ impl Display {
 
     pub fn set_radio_frequency(&mut self, frequency: Option<u64>) {
         self.radio_frequency = Some(frequency);
+    }
+
+    pub fn set_radio_strength(&mut self, strength: RadioStrength) {
+        self.radio_strength = strength;
     }
 
     pub fn redraw(&self) -> io::Result<()> {
@@ -469,45 +529,61 @@ impl Display {
 
     fn idea_visible(&self, now: Instant) -> bool {
         self.ollama
-            .is_some_and(|status| status.phase == Phase::Working)
+            .is_some_and(|status| matches!(
+                status.phase,
+                Phase::Working | Phase::Incomplete | Phase::Invalid | Phase::Error
+            ))
             || self.idea_until.is_some_and(|until| now < until)
     }
 
     fn draw(&self) -> io::Result<()> {
         let (columns, rows) = terminal_size();
+        let mut frame = Vec::new();
+        self.render(&mut frame, columns, rows)?;
         let stdout = io::stdout();
         let mut output = stdout.lock();
-        self.render(&mut output, columns, rows)?;
+        output.write_all(&frame)?;
         output.flush()
     }
 
     fn render(&self, output: &mut impl Write, columns: usize, rows: usize) -> io::Result<()> {
         let width = columns.saturating_sub(1).max(1);
-        let input_rows = usize::from(self.input.is_some() && rows >= 3);
+        let input_rows = if self.input.is_none() || rows < 3 {
+            0
+        } else if columns >= 36 && rows >= 5 + if self.callsigns_enabled { 4 } else { 0 } {
+            2
+        } else {
+            1
+        };
+        let graph_rows = SIGNAL_GRAPH_ROWS * usize::from(
+            columns >= 52
+                && rows >= 3 + SIGNAL_GRAPH_ROWS + input_rows
+                    + if self.callsigns_enabled { 4 } else { 0 },
+        );
+        let separator_rows =
+            usize::from(self.callsigns_enabled && rows >= 4 + input_rows + graph_rows);
         let info_rows = if self.callsigns_enabled {
-            rows.saturating_sub(2 + input_rows).min(CALLSIGN_ROWS)
+            rows.saturating_sub(2 + input_rows + graph_rows + separator_rows).min(CALLSIGN_ROWS)
         } else {
             0
         };
-        let height = rows.saturating_sub(1 + info_rows + input_rows).max(1);
+        let height = rows
+            .saturating_sub(1 + graph_rows + info_rows + separator_rows + input_rows)
+            .max(1);
         let idea = self.idea_visible(Instant::now()) && width >= 3;
+        let warning = self.ollama.is_some_and(|status| {
+            matches!(status.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
+        });
         let status_limit = width;
         write!(output, "\x1b[H\x1b[2J")?;
-        if columns < 60 {
+        if columns < 60 || (columns < 75 && self.mycallsign.is_some()) {
             let status = format!(
-                "{}{}{}{}: {} Hz NR: {} WPM: {}  ",
-                if idea { "\u{1f4a1} " } else { "" },
-                if self.ollama.is_some_and(|s| {
-                    matches!(s.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
-                }) {
-                    "Ollama! "
-                } else {
-                    ""
-                },
+                "{}{}{}: {} Hz NR: {} WPM: {}",
+                self.mycallsign.as_ref().map(|call| format!("{call} ")).unwrap_or_default(),
                 self.radio_frequency
                     .map(|value| match value {
-                        Some(hz) => format!("RF: {}  ", format_radio_frequency(hz)),
-                        None => "RF: ?  ".to_owned(),
+                        Some(hz) => format!("RF: {} {}  ", format_radio_frequency(hz), format_radio_strength(self.radio_strength)),
+                        None => format!("RF: ? {}  ", format_radio_strength(self.radio_strength)),
                     })
                     .unwrap_or_default(),
                 if self.radio_frequency.is_some() { "Tone" } else { "Freq" },
@@ -520,90 +596,130 @@ impl Display {
                 .chars()
                 .take_while(|character| {
                     status_width += character.width().unwrap_or(0);
-                    status_width <= status_limit
+                    status_width <= status_limit.saturating_sub(if idea { 3 } else { 0 })
                 })
                 .collect();
             let used: usize = status.chars().map(|c| c.width().unwrap_or(0)).sum();
             write!(output, "{status}")?;
-            let mut line = StatusLine::new(output, status_limit.saturating_sub(used));
-            write_meter(&mut line, self.level, self.peak)?;
+            let mut line = StatusLine::new(
+                output,
+                status_limit.saturating_sub(used),
+            );
+            if idea {
+                line.write(" ", "\x1b[0m")?;
+                line.write("\u{1f4a1}", if warning { "\x1b[41m" } else { "\x1b[0m" })?;
+            }
+            if graph_rows == 0 {
+                line.write("  ", "\x1b[0m")?;
+                write_meter(&mut line, self.level, self.peak)?;
+            }
         } else {
             let mut status = StatusLine::new(output, status_limit);
-            status.write(if idea { " \u{1f4a1} " } else { "    " }, "\x1b[1;36m")?;
-            if self.ollama.is_some_and(|s| {
-                matches!(s.phase, Phase::Incomplete | Phase::Invalid | Phase::Error)
-            }) {
-                status.write("│ Ollama! ", "\x1b[1;91m")?;
+            if let Some(callsign) = &self.mycallsign {
+                status.write(callsign, "\x1b[1;96m")?;
+                status.write(" │ ", "\x1b[2m")?;
             }
-            status.write("│ ", "\x1b[2m")?;
             if let Some(frequency) = self.radio_frequency {
-                status.write("RF ", "\x1b[2m")?;
+                status.write("RF ", "\x1b[0;36m")?;
                 status.write(
                     &frequency.map(format_radio_frequency).unwrap_or_else(|| "?".into()),
                     "\x1b[1m",
                 )?;
                 status.write(" │ ", "\x1b[2m")?;
+                status.write(&format_radio_strength(self.radio_strength), "\x1b[1;92m")?;
+                status.write(" │ ", "\x1b[2m")?;
             }
             status.write(
                 if self.radio_frequency.is_some() { "Tone " } else { "Freq " },
-                "\x1b[2m",
+                "\x1b[0;36m",
             )?;
             status.write(&format!("{} Hz", self.frequency), "\x1b[1m")?;
-            status.write(" │ NR ", "\x1b[2m")?;
+            status.write(" │ ", "\x1b[2m")?;
+            status.write("NR ", "\x1b[0;36m")?;
             status.write(
                 if self.noise_filter { "ON" } else { "OFF" },
                 if self.noise_filter {
                     "\x1b[1;32m"
                 } else {
-                    "\x1b[2m"
+                    "\x1b[0m"
                 },
             )?;
             if self.noise_filter {
                 status.write(" ", "\x1b[2m")?;
             }
-            status.write(" │ WPM ", "\x1b[2m")?;
+            status.write(" │ ", "\x1b[2m")?;
+            status.write("WPM ", "\x1b[0;36m")?;
             status.write(&self.wpm.to_string(), "\x1b[1m")?;
+            if idea {
+                status.write(" ", "\x1b[0m")?;
+                status.write("\u{1f4a1}", if warning { "\x1b[41m" } else { "\x1b[0m" })?;
+            }
             if self.transmitting {
                 status.write(" │ TX", "\x1b[1;95m")?;
             }
-            status.write(" │ ", "\x1b[2m")?;
-            write_meter(&mut status, self.level, self.peak)?;
+            if graph_rows == 0 {
+                status.write(" │ ", "\x1b[2m")?;
+                write_meter(&mut status, self.level, self.peak)?;
+            }
+        }
+        if graph_rows > 0 {
+            write!(output, "\x1b[2;1H")?;
+            let mut line = StatusLine::new(output, width);
+            let graph_width = width.saturating_sub(8 + METER_WIDTH + 3).min(SIGNAL_SAMPLES);
+            let graph = signal_graph(&self.signal_history, Instant::now(), graph_width);
+            line.write(" SIGNAL ", "\x1b[1;36m")?;
+            write_meter(&mut line, self.level, self.peak)?;
+            line.write(" │ ", "\x1b[2m")?;
+            line.write(&graph, "\x1b[1;36m")?;
         }
         for index in 0..info_rows {
-            write!(output, "\x1b[{};1H", index + 2)?;
+            write!(output, "\x1b[{};1H", index + graph_rows + 2)?;
             let mut line = StatusLine::new(output, width);
             let slot_offset = info_rows.saturating_sub(self.recent_callsigns.len());
             let slot = index.checked_sub(slot_offset);
-            let info = if self.callsign_error.is_some() && index == 0 {
-                self.recent_callsigns
-                    .last()
-                    .map(|(_, info)| info.as_str())
+            let entry = if self.callsign_error.is_some() && index == 0 {
+                self.recent_callsigns.last()
             } else {
-                self.recent_callsigns
-                    .get(slot.unwrap_or(usize::MAX))
-                    .map(|(_, info)| info.as_str())
+                let first = self.recent_callsigns.len().saturating_sub(info_rows);
+                slot.and_then(|slot| self.recent_callsigns.get(first + slot))
             };
             if index == 0 {
                 if let Some(error) = &self.callsign_error {
                     let message = if self.callsigns.is_some() {
-                        format!("CTY! {} · {error}", info.unwrap_or(&self.callsign_info))
+                        let info = entry
+                            .map(|(_, info)| info.as_str())
+                            .unwrap_or(&self.callsign_info);
+                        format!("CTY! {info} · {error}")
                     } else {
                         format!("CTY: {error}")
                     };
-                    line.write(&message, "\x1b[2m")?;
-                } else {
-                        let info = info.unwrap_or(&self.callsign_info);
-                        if info == "Waiting for callsigns..." {
-                            line.write(info, "\x1b[3;2m")?;
-                        } else {
-                            line.write(info, "\x1b[2m")?;
-                        }
+                    line.write(&message, "\x1b[1;91m")?;
+                    continue;
                 }
-            } else if let Some(info) = info {
-                line.write(info, "\x1b[2m")?;
+            }
+            if let Some((name, info)) = entry {
+                if let Some(details) = info.strip_prefix(name) {
+                    line.write(name, "\x1b[1;92m")?;
+                    line.write(details, "\x1b[0m")?;
+                } else {
+                    line.write(info, "\x1b[0m")?;
+                }
+            } else if index == 0 {
+                let style = if self.callsign_info == "Waiting for callsigns..." {
+                    "\x1b[3;2m"
+                } else {
+                    "\x1b[0m"
+                };
+                line.write(&self.callsign_info, style)?;
             }
         }
-        write!(output, "\x1b[{};1H", info_rows + 2)?;
+        if separator_rows > 0 {
+            write!(output, "\x1b[{};1H", graph_rows + info_rows + 2)?;
+            let mut line = StatusLine::new(output, width);
+            line.write("─ RX / TX ", "\x1b[0;36m")?;
+            line.write(&"─".repeat(width.saturating_sub(10)), "\x1b[2;36m")?;
+        }
+        write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2)?;
 
         let mut row_starts = VecDeque::from([0]);
         let mut column = 0;
@@ -667,22 +783,35 @@ impl Display {
             write!(output, "\x1b[0m")?;
         }
         if input_rows > 0 {
+            if input_rows == 2 {
+                write!(output, "\x1b[{};1H", rows - 1)?;
+                let mut header = StatusLine::new(output, width);
+                let title = "╭─ TRANSMIT ";
+                let action = "[ ENTER ↵ ]";
+                let title_width: usize = title.chars().map(|c| c.width().unwrap_or(0)).sum();
+                let action_width: usize = action.chars().map(|c| c.width().unwrap_or(0)).sum();
+                header.write(title, "\x1b[1;95m")?;
+                header.write(
+                    &"─".repeat(width.saturating_sub(title_width + action_width + 1)),
+                    "\x1b[0;35m",
+                )?;
+                header.write(" ", "\x1b[0m")?;
+                header.write(action, "\x1b[1;36m")?;
+            }
             write!(output, "\x1b[{};1H", rows)?;
-            let prompt = "TX> ";
-            write!(output, "\x1b[0;36m{prompt}\x1b[0m")?;
-            let available = width.saturating_sub(prompt.len());
+            let prompt = if input_rows == 2 { "╰─❯ " } else { "TX❯ " };
+            let prompt_width: usize = prompt.chars().map(|c| c.width().unwrap_or(0)).sum();
+            let mut line = StatusLine::new(output, width);
+            line.write(prompt, "\x1b[1;95m")?;
+            let available = width.saturating_sub(prompt_width);
             if let Some(error) = &self.input_error {
-                write!(output, "\x1b[0;91m")?;
-                for c in error.chars().take(available) {
-                    write!(output, "{c}")?;
-                }
-                write!(output, "\x1b[0m")?;
+                line.write(error, "\x1b[0;91m")?;
             } else if let Some(input) = &self.input {
                 let cursor = self.input_cursor.min(input.len());
                 let skip = cursor.saturating_sub(available.saturating_sub(1));
                 let end = (skip + available).min(input.len());
-                write!(output, "{}", &input[skip..end])?;
-                let column = (prompt.len() + cursor - skip + 1).min(columns.max(1));
+                write!(line.output, "{}", &input[skip..end])?;
+                let column = (prompt_width + cursor - skip + 1).min(columns.max(1));
                 write!(output, "\x1b[{rows};{column}H")?;
             }
         }
@@ -734,6 +863,43 @@ fn write_meter<W: Write>(status: &mut StatusLine<'_, W>, level: f64, peak: f64) 
         status.write(text, style)?;
     }
     Ok(())
+}
+
+fn signal_graph(history: &VecDeque<(Instant, f64)>, now: Instant, width: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let mut columns = vec![None; width];
+    for &(time, level) in history {
+        let age = now.saturating_duration_since(time).as_millis() / SIGNAL_INTERVAL.as_millis();
+        if age >= width as u128 {
+            continue;
+        }
+        let normalized = if level > 0.0 {
+            ((20.0 * level.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let height = (normalized * (BARS.len() - 1) as f64).round() as usize;
+        columns[width - 1 - age as usize] = Some(height);
+    }
+    let mut previous = None;
+    for column in 0..width {
+        if let Some(height) = columns[column] {
+            if let Some((index, previous_height)) = previous {
+                let distance = column - index;
+                for offset in 1..distance {
+                    columns[index + offset] = Some(
+                        (previous_height * (distance - offset) + height * offset + distance / 2)
+                            / distance,
+                    );
+                }
+            }
+            previous = Some((column, height));
+        }
+    }
+    columns
+        .into_iter()
+        .map(|height| height.map_or(' ', |height| BARS[height]))
+        .collect()
 }
 
 fn level_meter(level: f64, peak: f64) -> String {
@@ -856,16 +1022,25 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_ollama_status_is_visible_in_wide_and_compact_terminals() {
+    fn ollama_warning_uses_red_idea_without_text() {
         let mut display = Display::new(true, 600.0);
-        for phase in [Phase::Incomplete, Phase::Invalid] {
+        for phase in [Phase::Incomplete, Phase::Invalid, Phase::Error] {
             display.update_ollama_status(Status { phase }, Instant::now());
             for width in [40, 80] {
                 let mut output = Vec::new();
                 display.render(&mut output, width, 4).unwrap();
-                assert!(String::from_utf8(output).unwrap().contains("Ollama!"));
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.contains("\x1b[41m\u{1f4a1}\x1b[0m"));
+                assert!(!output.contains("Ollama!"));
+                assert!(output.contains("Freq"));
             }
         }
+        display.update_ollama_status(Status { phase: Phase::Working }, Instant::now());
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 4).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains('\u{1f4a1}'));
+        assert!(!output.contains("\x1b[41m"));
     }
 
     #[test]
@@ -895,15 +1070,16 @@ mod tests {
     }
 
     #[test]
-    fn input_reserves_bottom_line() {
+    fn input_has_a_framed_console_when_space_allows() {
         let mut display = Display::new(false, 600.0);
         display.enable_input();
         display.input = Some("CQ TEST".into());
         let mut output = Vec::new();
         display.render(&mut output, 80, 6).unwrap();
-        assert!(String::from_utf8(output)
-            .unwrap()
-            .contains("\x1b[6;1H\x1b[0;36mTX> \x1b[0mCQ TEST"));
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("\x1b[5;1H\x1b[1;95m╭─ TRANSMIT "));
+        assert!(rendered.contains("[ ENTER ↵ ]"));
+        assert!(rendered.contains("\x1b[6;1H\x1b[1;95m╰─❯ \x1b[0mCQ TEST"));
     }
 
     #[test]
@@ -916,9 +1092,32 @@ mod tests {
             let mut output = Vec::new();
             display.render(&mut output, 12, 4).unwrap();
             let output = String::from_utf8(output).unwrap();
-            assert!(output.contains(&format!("TX> \x1b[0m{visible}")));
+            assert!(output.contains(&format!("TX❯ \x1b[0m{visible}")));
             assert!(output.ends_with(&format!("\x1b[4;{column}H")));
         }
+
+        display.input = Some("A".repeat(80));
+        display.input_cursor = 80;
+        let mut output = Vec::new();
+        display.render(&mut output, 40, 6).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("╰─❯ \x1b[0m"));
+        assert!(output.ends_with("\x1b[6;39H"));
+    }
+
+    #[test]
+    fn framed_input_keeps_received_text_and_errors_visible() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        display.enable_input();
+        display.text.push_back((0, 'E', TextStyle::Normal));
+        display.input_error = Some("TX error".into());
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 9).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b[6;1HE"));
+        assert!(output.contains("\x1b[8;1H\x1b[1;95m╭─ TRANSMIT "));
+        assert!(output.contains("\x1b[9;1H\x1b[1;95m╰─❯ \x1b[0m\x1b[0;91mTX error"));
     }
 
     #[test]
@@ -951,14 +1150,17 @@ mod tests {
         let mut bytes = Vec::new();
         display.render(&mut bytes, 100, 4).unwrap();
         let output = String::from_utf8(bytes).unwrap();
-        assert!(output
-            .contains("IZ1ABC · Italy · EU · CQ 15 · ITU 28 · lat 42.0 lon E +12.00 · UTC+1.0"));
+        assert!(output.contains(concat!(
+            "\x1b[1;92mIZ1ABC\x1b[0m\x1b[0m · Italy · EU · CQ 15 · ",
+            "ITU 28 · lat 42.0 lon E +12.00 · UTC+1.0"
+        )));
         assert!(output.ends_with("CQ \x1b[1;92mIZ1ABC\x1b[0m "));
         display.callsign_error = Some("download fallito".into());
         let mut bytes = Vec::new();
         display.render(&mut bytes, 100, 4).unwrap();
         let output = String::from_utf8(bytes).unwrap();
         assert!(output.contains("CTY! IZ1ABC · Italy"));
+        assert!(output.contains("\x1b[1;91mCTY! "));
         assert!(output.contains("download fallito"));
         display.callsign_error = None;
 
@@ -1022,10 +1224,19 @@ mod tests {
         let mut bytes = Vec::new();
         display.render(&mut bytes, 120, 8).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
-        for (row, name) in [(2, "IZ1CCC"), (3, "IZ1BBB"), (4, "IZ1DDD")] {
-            assert!(rendered.contains(&format!("\x1b[{row};1H\x1b[2m{name}")));
+        for (row, name) in [(3, "IZ1CCC"), (4, "IZ1BBB"), (5, "IZ1DDD")] {
+            assert!(rendered.contains(&format!("\x1b[{row};1H\x1b[1;92m{name}")));
         }
-        assert!(rendered.contains("\x1b[5;1H"));
+        assert!(rendered.contains("\x1b[6;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[7;1H"));
+
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 120, 5).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("\x1b[2;1H\x1b[1;92mIZ1BBB"));
+        assert!(rendered.contains("\x1b[3;1H\x1b[1;92mIZ1DDD"));
+        assert!(!rendered.contains("\x1b[1;92mIZ1CCC\x1b[0m\x1b[0m · Italy"));
+        assert!(rendered.contains("\x1b[4;1H\x1b[0;36m─ RX / TX "));
 
         let start = text.find("IZ1DDD").unwrap() as u64;
         assert!(display.mark_pending(start, start + 6));
@@ -1068,6 +1279,55 @@ mod tests {
     }
 
     #[test]
+    fn own_callsign_is_excluded_from_list_and_highlighting() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_callsigns();
+        display.set_mycallsign(Some("iz1aaa".into()));
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        let received = "IZ1BBB IZ1AAA IZ1AAAB IZ1AAA/P EA8/IZ1AAA ";
+        display.text.extend(received.chars().enumerate()
+            .map(|(i, c)| (i as u64, c, TextStyle::Normal)));
+        display.text.extend("IZ1AAA ".chars().map(|c| (u64::MAX, c, TextStyle::Transmitted)));
+        display.update_callsigns();
+        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["IZ1BBB", "IZ1AAAB"]);
+        let own_start = received.find("IZ1AAA ").unwrap();
+        assert!(display.callsign_marks[own_start..own_start + 6].iter().all(|marked| !marked));
+        assert!(display.callsign_marks[received.find("IZ1AAAB").unwrap()]);
+        let text: String = display.text.iter().map(|(_, c, _)| c).collect();
+        assert_eq!(text, format!("{received}IZ1AAA "));
+
+        assert!(display.replace_text(0, 6, "IZ1AAA"));
+        display.update_callsigns();
+        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["IZ1AAAB"]);
+    }
+
+    #[test]
+    fn transmitted_callsigns_do_not_enter_the_received_list() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ,I;").unwrap());
+        for character in "IZ1AAA I1UBOW ".chars() {
+            display.push_transmitted(character);
+            display.update_callsigns();
+        }
+        assert!(display.recent_callsigns.is_empty());
+
+        display.text.extend(
+            "IZ1BBB "
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.update_callsigns();
+        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["IZ1BBB"]);
+        let text: String = display.text.iter().map(|(_, c, _)| c).collect();
+        assert_eq!(text, "IZ1AAA I1UBOW IZ1BBB ");
+    }
+
+    #[test]
     fn correction_preserves_its_position_among_other_callsigns() {
         let mut display = Display::new(true, 600.0);
         display.enable_callsigns();
@@ -1095,13 +1355,53 @@ mod tests {
         display.render(&mut bytes, 80, 8).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
         assert!(rendered.contains("\x1b[2;1H"));
-        assert!(rendered.contains("\x1b[3;1H\x1b[4;1H\x1b[5;1H"));
+        assert!(rendered.contains("\x1b[3;1H\x1b[0mLoading callsign database..."));
+        assert!(rendered.contains("\x1b[4;1H\x1b[5;1H\x1b[6;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[7;1H"));
 
         let mut bytes = Vec::new();
         display.render(&mut bytes, 80, 3).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
         assert!(rendered.contains("\x1b[3;1H"));
         assert!(!rendered.contains("\x1b[4;1H"));
+    }
+
+    #[test]
+    fn callsign_details_fit_narrow_screen_without_overwriting_rx_or_tx() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        display.enable_input();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        display.text.extend(
+            "IZ1ABC "
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.update_callsigns();
+        let mut bytes = Vec::new();
+        display.render(&mut bytes, 16, 7).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("\x1b[4;1H\x1b[1;92mIZ1ABC\x1b[0m\x1b[0m · Italy"));
+        assert!(rendered.contains("\x1b[5;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[6;1H\x1b[1;92mIZ1ABC"));
+        assert!(rendered.contains("\x1b[7;1H\x1b[1;95mTX❯ "));
+    }
+
+    #[test]
+    fn separator_yields_to_text_and_input_in_short_terminals() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        display.enable_input();
+        display.text.push_back((0, 'E', TextStyle::Normal));
+        for (rows, separator) in [(4, false), (5, true)] {
+            let mut bytes = Vec::new();
+            display.render(&mut bytes, 20, rows).unwrap();
+            let rendered = String::from_utf8(bytes).unwrap();
+            assert_eq!(rendered.contains("─ RX / TX "), separator);
+            assert!(rendered.contains(&format!("\x1b[{};1HE", rows - 1)));
+            assert!(rendered.contains(&format!("\x1b[{rows};1H\x1b[1;95mTX❯ ")));
+        }
     }
 
     #[test]
@@ -1315,7 +1615,7 @@ mod tests {
     }
 
     #[test]
-    fn idea_replaces_cw_and_is_visible_after_completion() {
+    fn idea_follows_wpm_and_is_visible_after_completion() {
         let mut display = Display::new(true, 600.0);
         let now = Instant::now();
         let mut bytes = Vec::new();
@@ -1327,13 +1627,13 @@ mod tests {
             },
             now,
         );
-        for width in [23, 80] {
+        for width in [40, 80] {
             let mut bytes = Vec::new();
             display.render(&mut bytes, width, 3).unwrap();
             let text = String::from_utf8(bytes).unwrap();
             let status = text.split("\x1b[2;1H").next().unwrap();
             assert_eq!(status.matches('\u{1f4a1}').count(), 1);
-            assert!(status.find('\u{1f4a1}').unwrap() < status.find("Freq").unwrap());
+            assert!(status.find('\u{1f4a1}').unwrap() > status.find("WPM").unwrap());
             assert!(!status.contains(" CW "));
             assert!(!status.contains("Ollama"));
         }
@@ -1390,6 +1690,53 @@ mod tests {
     }
 
     #[test]
+    fn radio_strength_shows_s_units_and_follows_frequency() {
+        assert_eq!(format_radio_strength(RadioStrength::Measured(-60)), "<S1    ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(-12)), "S7     ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(0)), "S9     ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(20)), "S9+20  ");
+        assert_eq!(format_radio_strength(RadioStrength::Measured(1000)), "S9+999+");
+        assert_eq!(format_radio_strength(RadioStrength::Unsupported), "S--    ");
+        let mut display = Display::new(false, 600.0);
+        display.set_radio_frequency(Some(28_049_100));
+        display.set_radio_strength(RadioStrength::Measured(-12));
+        for width in [50, 100] {
+            let mut output = Vec::new();
+            display.render(&mut output, width, 3).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.find("28.049.10").unwrap() < output.find("S7").unwrap());
+            assert!(output.find("S7").unwrap() < output.find("Tone").unwrap());
+        }
+    }
+
+    #[test]
+    fn radio_strength_changes_do_not_move_status_fields() {
+        let mut display = Display::new(false, 600.0);
+        display.set_radio_frequency(Some(28_049_100));
+        for width in [60, 100] {
+            let mut positions = None;
+            for strength in [
+                RadioStrength::Measured(-60),
+                RadioStrength::Measured(-24),
+                RadioStrength::Measured(20),
+                RadioStrength::Unsupported,
+                RadioStrength::Unavailable,
+            ] {
+                display.set_radio_strength(strength);
+                let mut output = Vec::new();
+                display.render(&mut output, width, 3).unwrap();
+                let output = String::from_utf8(output).unwrap();
+                let current = [output.find("Tone").unwrap(), output.find("NR").unwrap(), output.find("WPM").unwrap()];
+                if let Some(expected) = positions {
+                    assert_eq!(current, expected);
+                } else {
+                    positions = Some(current);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn status_shows_filter_state_and_clips_unicode_safely() {
         let mut display = Display::new(true, 600.0);
         display.noise_filter = true;
@@ -1404,7 +1751,7 @@ mod tests {
         display.render(&mut bytes, 23, 3).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("NR: ON"));
-        assert!(text.starts_with("\x1b[H\x1b[2J\u{1f4a1} "));
+        assert!(text.contains('\u{1f4a1}'));
     }
 
     #[test]
@@ -1462,6 +1809,74 @@ mod tests {
         assert_eq!(level_meter(display.level, display.peak), "░░░░░░░░░░░░░░░░");
         display.update_level(0.0, 0.0, now + Duration::from_secs(4));
         assert_eq!(level_meter(display.level, display.peak), "░░░░░░░░░░░░░░░░");
+    }
+
+    #[test]
+    fn signal_graph_joins_samples_without_spaces() {
+        let now = Instant::now();
+        let history = VecDeque::from([
+            (now - Duration::from_millis(700), 0.1),
+            (now - Duration::from_millis(600), 0.1),
+            (now - Duration::from_millis(400), 0.1),
+            (now, 0.1),
+        ]);
+        assert_eq!(signal_graph(&history, now, 8), "▆▆▆▆▆▆▆▆");
+        assert!(signal_graph(&history, now + Duration::from_secs(2), 8).trim().is_empty());
+
+        let rising = VecDeque::from([
+            (now - Duration::from_millis(200), 0.0),
+            (now, 1.0),
+        ]);
+        assert_eq!(signal_graph(&rising, now, 3), "▁▅█");
+        assert_eq!(signal_graph(&rising, now + Duration::from_millis(100), 5), " ▁▅█ ");
+
+        let mut display = Display::new(false, 600.0);
+        let samples: Vec<_> = (0..70)
+            .map(|index| (now + Duration::from_millis(index * 100), index as f64))
+            .collect();
+        display.update_signal_history(&samples);
+        assert_eq!(display.signal_history.len(), SIGNAL_SAMPLES);
+        assert_eq!(display.signal_history.front().unwrap().1, 6.0);
+    }
+
+    #[test]
+    fn own_callsign_and_graph_fit_status_without_hiding_peak() {
+        let mut display = Display::new(false, 600.0);
+        display.set_mycallsign(Some("IZ1ABC".into()));
+        display.set_radio_frequency(Some(28_049_100));
+        display.update_level(1.0, 1.0, Instant::now());
+        display.update_signal_history(&[(Instant::now(), 0.5)]);
+        display.text.push_back((0, 'E', TextStyle::Normal));
+        let mut output = Vec::new();
+        display.render(&mut output, 100, 8).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("\x1b[1;96mIZ1ABC\x1b[0m"));
+        assert!(!rendered.contains("MY "));
+        assert!(rendered.contains("28.049.10"));
+        assert!(rendered.contains("\x1b[1;95;48;5;237m┃"));
+        assert!(rendered.contains("\x1b[2;1H\x1b[1;36m SIGNAL "));
+        assert!(!rendered.contains("now"));
+        let (_, graph) = rendered.split_once("\x1b[2;1H").unwrap();
+        assert!(graph.find("┃").unwrap() < graph.find("▇").unwrap());
+        assert!(rendered.ends_with("\x1b[3;1HE"));
+
+        let mut output = Vec::new();
+        display.render(&mut output, 60, 8).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        let (status, rest) = rendered.split_once("\x1b[2;1H").unwrap();
+        assert!(status.contains("IZ1ABC"));
+        assert!(status.contains("WPM"));
+        let graph = rest.split("\x1b[3;1H").next().unwrap();
+        assert!(graph.contains("\x1b[1;95;48;5;237m┃"));
+
+        let mut output = Vec::new();
+        display.render(&mut output, 40, 4).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("IZ1ABC"));
+        assert!(!rendered.contains("MY IZ1ABC"));
+        assert!(rendered.contains("Freq") || rendered.contains("Tone"));
+        assert!(rendered.contains("\x1b[2;1H"));
+        assert!(!rendered.contains(" SIGNAL "));
     }
 
     #[test]
@@ -1537,7 +1952,7 @@ mod tests {
         let mut bytes = Vec::new();
         display.render(&mut bytes, 60, 3).unwrap();
         let output = String::from_utf8(bytes).unwrap();
-        assert!(output.contains("\x1b[1;36m \u{1f4a1} \x1b[0m"));
+        assert!(output.contains("\x1b[0m\u{1f4a1}\x1b[0m"));
         assert!(output.contains("\x1b[1;32;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;33;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;31;48;5;237m█\x1b[0m"));

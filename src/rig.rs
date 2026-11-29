@@ -38,7 +38,12 @@ impl Rig {
             let line = line.trim_end().to_owned();
             if let Some(code) = line.strip_prefix("RPRT ") {
                 if code != "0" {
-                    return Err(io::Error::other(format!("Hamlib {command}: RPRT {code}")));
+                    let kind = if code == "-4" || code == "-11" {
+                        io::ErrorKind::Unsupported
+                    } else {
+                        io::ErrorKind::Other
+                    };
+                    return Err(io::Error::new(kind, format!("Hamlib {command}: RPRT {code}")));
                 }
                 return Ok(lines);
             }
@@ -64,6 +69,12 @@ impl Rig {
             .ok()
             .filter(|value| *value > 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frequenza radio non valida"))
+    }
+
+    pub fn strength(&self) -> io::Result<i32> {
+        self.value("get_level STRENGTH", "Level Value:")?
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "S-meter radio non valido"))
     }
 
     fn stop_morse(&self) -> io::Result<()> {
@@ -207,6 +218,19 @@ mod tests {
         assert_eq!(rig.frequency().unwrap(), 14074000);
         assert_eq!(rig.value("get_func FBKIN", "Func Status:").unwrap(), "1");
         assert_eq!(rig.value("get_level KEYSPD", "Level Value:").unwrap(), "25");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reads_strength_and_reports_unsupported_and_invalid_values() {
+        let (rig, worker) = server(vec![
+            ("get_level STRENGTH", "get_level: STRENGTH\nLevel Value: -12\nRPRT 0\n"),
+            ("get_level STRENGTH", "get_level: STRENGTH\nRPRT -11\n"),
+            ("get_level STRENGTH", "get_level: STRENGTH\nnot-a-number\nRPRT 0\n"),
+        ]);
+        assert_eq!(rig.strength().unwrap(), -12);
+        assert_eq!(rig.strength().unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(rig.strength().unwrap_err().kind(), io::ErrorKind::InvalidData);
         worker.join().unwrap();
     }
 

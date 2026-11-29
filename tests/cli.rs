@@ -214,6 +214,14 @@ fn rejects_truncated_pcm_and_invalid_options() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--output-device"));
+    for callsign in ["", "NOTACALL", "IZ1AAA/P", "IZ 1AAA"] {
+        let output = run_with_input(&["--stdin", "--mycallsign", callsign], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--mycallsign"));
+    }
+    let output = run_with_input(&["--stdin", "--mycallsign", "iz1aaa"], &audio(8000, 20.0));
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SOS SOS");
 }
 
 #[test]
@@ -234,6 +242,7 @@ fn help_lists_every_supported_option() {
         "--wpm",
         "--status",
         "--callsigns",
+        "--mycallsign",
         "--ollama",
         "--ollama-model",
         "--ollama-port",
@@ -459,6 +468,7 @@ fn ollama_corrects_decoded_audio_instead_of_printing_raw_text() {
     assert_eq!(body["options"]["temperature"], 0);
     assert_eq!(body["options"]["top_p"], 0.1);
     assert_eq!(body["options"]["repeat_penalty"], 1.2);
+    assert_eq!(body["options"]["num_ctx"], 2048);
     let system =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/ollama-prompt.md")).unwrap();
     assert_eq!(body["system"], system);

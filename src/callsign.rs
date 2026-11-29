@@ -51,6 +51,18 @@ pub struct Database {
     exact: HashMap<String, Entity>,
 }
 
+pub fn plausible_base_callsign(part: &str) -> bool {
+    if part.len() > 20 || !part.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let Some(digit) = part.bytes().rposition(|c| c.is_ascii_digit()) else {
+        return false;
+    };
+    digit > 0
+        && digit + 1 < part.len()
+        && part.as_bytes()[digit + 1..].iter().any(u8::is_ascii_alphabetic)
+}
+
 impl Database {
     pub fn parse(data: &str) -> Result<Self, String> {
         let content: String = data
@@ -172,20 +184,10 @@ impl Database {
         {
             return None;
         }
-        let is_base = |part: &&str| {
-            let Some(digit) = part.bytes().rposition(|c| c.is_ascii_digit()) else {
-                return false;
-            };
-            digit > 0
-                && digit + 1 < part.len()
-                && part.as_bytes()[digit + 1..]
-                    .iter()
-                    .any(u8::is_ascii_alphabetic)
-        };
         let bases: Vec<usize> = parts
             .iter()
             .enumerate()
-            .filter(|(_, part)| is_base(part))
+            .filter(|(_, part)| plausible_base_callsign(part))
             .map(|(index, _)| index)
             .collect();
         if bases.is_empty() {
