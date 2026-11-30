@@ -1,473 +1,471 @@
 # cwvista
 
-**cwvista** è un programma da terminale per **Linux**, scritto in **Rust**
-(edizione 2021) e derivato da cWizard. Decodifica audio Morse CW in tempo reale e consente di
-trasmettere testo in Morse, tramite audio o tramite una radio controllata con
-Hamlib. Opzionalmente riconosce i nominativi e usa Ollama locale per correggere
-il testo ricevuto.
+**cwvista** is a **Linux** terminal application written in **Rust** (2021
+edition), derived from cWizard. It decodes Morse CW audio in real time and can
+transmit Morse text as audio or through a radio controlled by Hamlib. It can
+optionally recognize callsigns and use a local Ollama model to correct received
+text.
 
-## Requisiti
+## Requirements
 
-- **Sistema operativo:** Linux, con terminale che supporti Unicode e colori ANSI.
-- **Compilazione:** toolchain Rust e Cargo. Cargo scarica le dipendenze Rust
-  elencate in `Cargo.toml`.
-- **Audio:** `arecord` per acquisire audio e `aplay` per trasmettere il tono
-  audio; entrambi sono forniti dal pacchetto `alsa-utils`. `arecord` non serve
-  con `--stdin`; `aplay` non serve per il TX via Hamlib.
-- **Nominativi, facoltativo:** `curl` e connessione Internet almeno al primo
-  utilizzo di `--callsigns`, per scaricare il database CTY.
-- **Ollama, facoltativo:** server [Ollama](https://ollama.com/) locale avviato,
-  modello installato e file del prompt accessibile. L'audio non viene inviato
-  a Ollama: il programma gli invia il testo decodificato.
-- **Hamlib, facoltativo:** [Hamlib](https://hamlib.github.io/) con `rigctld`
-  avviato separatamente e collegato alla radio; la radio e il backend devono
-  supportare le operazioni richieste. `rigctl` è utile per elencare i modelli.
+- **Operating system:** Linux, with a terminal supporting Unicode and ANSI colors.
+- **Build:** Rust toolchain and Cargo. Cargo downloads the Rust dependencies
+  listed in `Cargo.toml`.
+- **Audio:** `arecord` to capture audio and `aplay` to transmit audio tones;
+  both are provided by the `alsa-utils` package. `arecord` is not needed with
+  `--stdin`; `aplay` is not needed for Hamlib TX.
+- **Callsigns, optional:** an Internet connection at least on the
+  first use of `--callsigns`, to download the CTY database.
+- **Ollama, optional:** a running local [Ollama](https://ollama.com/) server,
+  an installed model, and an accessible prompt file. Audio is not sent to
+  Ollama: the program sends decoded text.
+- **Hamlib, optional:** [Hamlib](https://hamlib.github.io/) with `rigctld`
+  running separately and connected to the radio; the radio and backend must
+  support the required operations. `rigctl` is useful for listing models.
 
-Per esempio, su Debian/Ubuntu, installare gli strumenti audio e `curl` con:
+For example, on Debian/Ubuntu, install the audio tools with:
 
 ```console
-sudo apt install alsa-utils curl
+sudo apt install alsa-utils
 ```
 
-## Compilazione e avvio
+## Build and run
 
-Eseguire dalla directory del progetto:
+From the project directory:
 
 ```console
 cargo build --release
 ```
 
-Avviare la ricezione con il tono CW a 600 Hz:
+Start receiving with a 600 Hz CW tone:
 
 ```console
 ./target/release/cwvista --frequency 600 --status
 ```
 
-Il dispositivo ALSA predefinito deve essere configurato per acquisire il
-microfono o l'ingresso audio desiderato. Per elencare i dispositivi:
+The default ALSA device must be configured to capture the desired microphone or
+audio input. To list devices:
 
 ```console
 arecord -L
 ```
 
-Per sceglierne uno usare `--device NOME`. Il testo va su stdout;
-`--status` mostra la barra del livello e i WPM stimati sopra il testo continuo
-quando stdout e stderr condividono il terminale. La schermata mostra la parte
-più recente del testo e va a capo dopo due secondi di silenzio audio. Il ritorno
-a capo è solo visivo e non viene aggiunto all'output reindirizzato. Per
-conservare integralmente il testo, reindirizzare stdout su
-un file: in questo caso lo stato viene scritto separatamente su stderr.
-Ctrl-C arresta la cattura. `--help` elenca tutte le opzioni.
+Use `--device NAME` to select one. Text is written to stdout; when stdout and
+stderr share a terminal, `--status` shows the level bar and estimated WPM above
+the continuous text. The screen shows the most recent text and starts a new
+line after two seconds of audio silence. This line break is visual only and is
+not added to redirected output. To keep the complete text, redirect stdout to
+a file; status is then written separately to stderr. Ctrl-C stops capture.
+`--help` lists all options.
 
-## Opzioni
+## Options
 
-| Opzione | Uso | Default |
+| Option | Usage | Default |
 | --- | --- | --- |
-| `-h`, `--help` | Mostra l'aiuto ed esce | |
-| `--device NOME` | Dispositivo ALSA usato da `arecord` | `default` |
-| `--output-device NOME` | Dispositivo ALSA usato da `aplay` per trasmettere | `default` |
-| `--stdin` | Legge PCM grezzo da stdin invece di usare `arecord` | disattivato |
-| `--rate HZ` | Frequenza di campionamento, da 8000 a 192000 Hz | `8000` |
-| `--frequency HZ` | Frequenza del tono, da 100 Hz a un quarto di `--rate` | `600` |
-| `--threshold N` | Soglia minima normalizzata, da 0.0001 a 1 | `0.01` |
-| `--wpm N` | Stima iniziale della velocità, da 5 a 60 WPM | `20` |
-| `--rigctld IP:PORTA` | Abilita radio Hamlib tramite server rigctld; IP numerico e porta | disattivato |
-| `--status` | Mostra frequenza, filtro, livello e WPM | disattivato |
-| `--callsigns` | Evidenzia nominativi plausibili e mostra dati DXCC | disattivato |
-| `--mycallsign CALL` | Mostra il proprio nominativo e lo esclude dalla lista CTY; non abilita `--callsigns` | non impostato |
-| `--ollama` | Abilita la correzione locale | disattivato |
-| `--ollama-model NOME` | Modello Ollama installato | `qwen2.5:0.5b` |
-| `--ollama-port N` | Porta locale Ollama, da 1 a 65535 | `11434` |
-| `--ollama-prompt FILE` | File del prompt di sistema | `./ollama-prompt.md` |
-| `--ollama-debug FILE` | Aggiunge richieste e risposte al log; richiede `--ollama` | disattivato |
+| `-h`, `--help` | Show help and exit | |
+| `--device NAME` | ALSA device used by `arecord` | `default` |
+| `--output-device NAME` | ALSA device used by `aplay` for audio transmission | `default` |
+| `--stdin` | Read raw PCM from stdin instead of using `arecord` | off |
+| `--rate HZ` | Sample rate, from 8000 to 192000 Hz | `8000` |
+| `--frequency HZ` | Tone frequency, from 100 Hz to one quarter of `--rate` | `600` |
+| `--threshold N` | Minimum normalized threshold, from 0.0001 to 1 | `0.01` |
+| `--wpm N` | Initial speed estimate, from 5 to 60 WPM | `20` |
+| `--rigctld IP:PORT` | Enable a Hamlib radio through rigctld; numeric IP and port | off |
+| `--status` | Show frequency, filter, level and WPM | off |
+| `--callsigns` | Highlight plausible callsigns and show DXCC data | off |
+| `--mycallsign CALL` | Show your callsign and exclude it from the CTY list; does not enable `--callsigns` | unset |
+| `--ollama` | Enable local correction | off |
+| `--ollama-model NAME` | Installed Ollama model | `qwen2.5:0.5b` |
+| `--ollama-port N` | Local Ollama port, from 1 to 65535 | `11434` |
+| `--ollama-prompt FILE` | System prompt file | `./ollama-prompt.md` |
+| `--ollama-debug FILE` | Append requests and responses to a log; requires `--ollama` | off |
 
-Le opzioni `--ollama-model`, `--ollama-port` e `--ollama-prompt` configurano
-Ollama, ma non lo attivano: occorre anche `--ollama`. Il nominativo impostato
-con `--mycallsign` va specificato a ogni avvio.
+`--ollama-model`, `--ollama-port` and `--ollama-prompt` configure Ollama but do
+not enable it: `--ollama` is also required. A callsign set with `--mycallsign`
+must be specified on every launch.
 
-## Esempi di utilizzo
+## Usage examples
 
-Tutti i comandi seguenti si eseguono dalla directory del progetto; sostituire
-i dispositivi, il nominativo e gli indirizzi di esempio con quelli effettivi.
-Ogni blocco è indipendente, salvo dove indicato.
+Run all commands below from the project directory, replacing example devices,
+callsigns and addresses with your own. Each block is independent unless stated
+otherwise.
 
-Mostrare l'aiuto:
+Show help:
 
 ```console
 ./target/release/cwvista --help
 ```
 
-Ricevere e visualizzare lo stato:
+Receive and show status:
 
 ```console
 ./target/release/cwvista --status
 ```
 
-Riconoscere i nominativi ricevuti, escludendo il proprio dalla lista:
+Recognize received callsigns, excluding your own from the list:
 
 ```console
 ./target/release/cwvista --status --callsigns --mycallsign IZ1ABC
 ```
 
-Selezionare ingresso, tono, soglia e velocità iniziale:
+Select the input, tone, threshold and initial speed:
 
 ```console
 ./target/release/cwvista --device hw:1,0 --frequency 700 --threshold 0.02 --wpm 25 --status
 ```
 
-Selezionare separatamente ingresso e uscita audio:
+Select separate audio input and output devices:
 
 ```console
 ./target/release/cwvista --device hw:1,0 --output-device hw:2,0 --status
 ```
 
-Usare una frequenza di campionamento diversa:
+Use a different sample rate:
 
 ```console
 ./target/release/cwvista --rate 48000 --frequency 700 --status
 ```
 
-Leggere PCM grezzo da stdin e salvare il testo decodificato:
+Read raw PCM from stdin and save the decoded text:
 
 ```console
-arecord -q -t raw -f S16_LE -c 1 -r 8000 | ./target/release/cwvista --stdin --rate 8000 --status > ricevuto.txt
+arecord -q -t raw -f S16_LE -c 1 -r 8000 | ./target/release/cwvista --stdin --rate 8000 --status > received.txt
 ```
 
-Usare Ollama già avviato, con un modello installato e log diagnostico:
+Use a running Ollama server with an installed model and a diagnostic log:
 
 ```console
 ./target/release/cwvista --status --ollama --ollama-model qwen3:8b --ollama-port 11434 --ollama-prompt ./ollama-prompt.md --ollama-debug ollama-debug.log
 ```
 
-L'uso con Hamlib e la preparazione di Ollama sono descritti nelle rispettive
-sezioni seguenti.
+Hamlib usage and Ollama setup are described in their respective sections below.
 
-## Riconoscimento dei nominativi
+## Callsign recognition
 
-Con `--callsigns` occorrono `curl` e una connessione Internet almeno al primo
-utilizzo. Un thread separato scarica il database pubblico
-[CTY di country-files.com](https://www.country-files.com/cty/cty_wt_mod.dat)
-e lo salva in `${XDG_CACHE_HOME:-$HOME/.cache}/cwcli/cty_wt_mod.dat`.
-Il nome `cwcli` della cache è mantenuto per compatibilità con la versione precedente.
-La cache viene controllata ogni giorno e aggiornata quando ha almeno sette
-giorni; se il download fallisce, viene mantenuta la cache valida precedente e
-la schermata segnala l'errore (`CTY!` se usa la cache). Il download non
-blocca la decodifica.
+`--callsigns` requires an Internet connection at least on first use. HTTPS
+downloads are handled internally; no external downloader is required.
+A separate thread downloads the public
+[CTY database from country-files.com](https://www.country-files.com/cty/cty_wt_mod.dat)
+and saves it to `${XDG_CACHE_HOME:-$HOME/.cache}/cwcli/cty_wt_mod.dat`. The
+`cwcli` cache name is retained for compatibility with the previous version.
+The cache is checked daily and refreshed when it is at least seven days old;
+if the download fails, the previous valid cache is retained and the screen
+reports the error (`CTY!` when using the cache). Downloading does not block
+decoding. Until a callsign is recognized, the callsign area shows the cache
+file's full path and last modification date in local time; it reports when
+the file has not yet been downloaded.
 
-Su un terminale condiviso da stdout e stderr, tre righe sotto lo stato mostrano
-i tre nominativi distinti più recenti, con il più recente in basso, con entità DXCC,
-continente, zone CQ e ITU, coordinate e scostamento UTC indicativi. Una riga
-separa i nominativi dal testo RX/TX. Nei terminali molto piccoli lo spazio dei
-nominativi si riduce e il separatore viene omesso se necessario, per conservare
-una riga di testo. Le coordinate usano longitudine
-positiva verso est. Si tratta dei dati associati al prefisso, non
-necessariamente della posizione effettiva della stazione; UTC non considera
-automaticamente l'ora legale. I prefissi portatili e le eccezioni esatte CTY
-vengono riconosciuti; `/MM` e `/AM` non vengono attribuiti a una nazione.
-Una nuova occorrenza di un nominativo già visto lo riporta nella riga in basso.
-Nelle righe CTY i nominativi sono evidenziati in verde e i dettagli restano
-chiari; eventuali errori CTY sono evidenziati in rosso.
-La lista contiene solo i nominativi ricevuti, non quelli trasmessi.
-Con `--mycallsign` si indica il proprio nominativo base: viene escluso dal
-riconoscimento CTY, anche con prefissi o suffissi portatili separati da `/`,
-ma rimane nel testo ricevuto o trasmesso e appare nella barra di stato.
-L'opzione non attiva `--callsigns`.
+When stdout and stderr share a terminal, three rows below the status show the
+three most recent distinct callsigns, newest at the bottom, with their DXCC
+entity, continent, CQ and ITU zones, approximate coordinates and UTC offset.
+A row separates the callsigns from RX/TX text. On very small terminals the
+callsign area is reduced and the separator is omitted if necessary to retain
+a text row. Coordinates use positive longitude east. These are prefix data,
+not necessarily the station's actual location; UTC does not automatically
+account for daylight saving time. Portable prefixes and exact CTY exceptions
+are recognized; `/MM` and `/AM` are not assigned to a country. A new
+occurrence of a previously seen callsign moves it to the bottom row.
+In CTY rows callsigns are highlighted in green, details remain light, and CTY
+errors are highlighted in red. The list contains received callsigns only, not
+transmitted ones.
 
-Un nominativo completo e plausibile con prefisso noto appare verde; l'ultima
-parola viene considerata completa dopo due secondi di inattività o a fine
-input. Con Ollama rimane gialla finché è in attesa, poi diventa verde se
-riconosciuta, anche se corretta. Il controllo verifica forma e prefisso:
-**non dimostra che il nominativo sia assegnato o attivo** e può produrre falsi
-positivi. Senza terminale condiviso il riconoscimento viene disattivato con
-un avviso su stderr e stdout resta testo semplice.
+Use `--mycallsign` to specify your base callsign. It is excluded from CTY
+recognition, including with portable prefixes or suffixes separated by `/`,
+but remains in received or transmitted text and appears in the status bar.
+This option does not enable `--callsigns`.
 
-## Interfaccia e decodifica
+A complete, plausible callsign with a known prefix appears in green; the last
+word is considered complete after two seconds of inactivity or at end of input.
+With Ollama, it remains yellow while pending and turns green if recognized,
+even after correction. The check verifies the format and prefix; **it does not
+prove that a callsign is assigned or active**, and false positives are
+possible. Without a shared terminal, recognition is disabled with a warning
+on stderr and stdout remains plain text.
 
-La barra nello stato rappresenta il livello del tono selezionato su scala
-logaritmica da -60 a 0 dB rispetto all'ampiezza normalizzata. Il simbolo `┃`
-magenta mantiene visibile il picco per due secondi, sullo stesso sfondo grigio
-uniforme della barra. La barra è disponibile sul terminale condiviso e scende
-gradualmente a 30 dB al secondo, mentre risponde subito agli aumenti. Il
-decadimento riguarda solo la visualizzazione, non la decodifica;
-lo stato reindirizzato rimane testuale. Sui terminali più
-ampi la riga di stato evidenzia frequenza, filtro e WPM, e colora la barra
-dal verde al giallo e al rosso; sui terminali stretti usa una versione compatta.
-Quando c'è spazio, sotto lo stato il grafico compatto `AUDIO` mostra rettangoli
-affiancati per il livello medio del tono nel tempo, con campioni di circa 100 ms
-e fino a 6,4 secondi di storia. Il livello corrente e il picco sono mostrati
-prima dello storico. La scala è logaritmica come la barra; gli intervalli tra
-campioni vengono interpolati e non mostrano quindi l'andamento reale durante
-eventuali interruzioni. Nei terminali piccoli il grafico viene nascosto.
-Il punto accanto a `AUDIO` è verde quando il decoder rileva un tono CW
-durante l'ultimo aggiornamento, rosso in trasmissione e grigio altrimenti.
-Quando Ollama è abilitato, il punto accanto a `AI` è verde durante una
-richiesta, rosso in caso di errore o risposta non valida e grigio a riposo.
+## Interface and decoding
 
-La frequenza iniziale è 600 Hz, la frequenza di campionamento è 8000 Hz.
-Regolare `--frequency` sul tono e, se necessario, `--threshold` (ampiezza
-normalizzata minima) per escludere il rumore. Il rilevatore Goertzel usa una
-finestra di 14 ms, aggiornata ogni 4 ms (32 campioni a 8000 Hz), e soglie
-distinte di attivazione e rilascio, adattate anche al rumore a larga banda.
-La maggiore selettività attenua i toni lontani dalla frequenza impostata:
-regolarla vicino al segnale ricevuto. La velocità viene stimata dai tempi recenti
-dei segnali; impulsi troppo brevi vengono scartati. 8000 Hz è consigliato per la ricezione CW.
-Durante l'acquisizione interattiva con `arecord`, usare Pagina Su e Pagina Giù
-per aumentare o diminuire la frequenza del tono di 10 Hz. Con
-`--status` la frequenza corrente appare nella riga di stato. I tasti richiedono
-stdin, stdout e stderr sullo stesso terminale in primo piano; non sono attivi
-con `--stdin` o con output reindirizzato.
+The status bar represents the selected tone level on a logarithmic scale from
+-60 to 0 dB relative to normalized amplitude. The magenta `┃` marker holds
+the peak for two seconds, on the same uniform gray background as the bar.
+The bar is available on a shared terminal and falls gradually at 30 dB per
+second while responding immediately to increases. The decay affects only the
+display, not decoding; redirected status remains textual. On wider terminals
+the status line highlights frequency, filter and WPM, and colors the bar from
+green through yellow to red; narrow terminals use a compact layout.
 
-Premere `Ctrl+N` per attivare o disattivare il filtro anti-fruscio; nella riga di
-stato `NR: ON/OFF` indica la selezione. All'avvio è disattivato. Il filtro
-riduce i falsi rilevamenti da rumore a larga banda confrontando l'energia del
-tono con quella complessiva su una finestra di 8 ms prima di decidere se
-decodificare un tono, per non escludere facilmente segnali leggermente
-fuori frequenza. La barra
-misura il livello prima di questo controllo, quindi non cambia attivando NR.
-Il filtro non modifica l'audio e può escludere segnali CW molto deboli; non
-elimina interferenze sulla stessa frequenza.
+When there is room, the compact `AUDIO` graph below the status shows adjacent
+rectangles for the average tone level over time, sampled approximately every
+100 ms with up to 6.4 seconds of history. Current level and peak appear before
+the history. The scale is logarithmic like the bar; gaps between samples are
+interpolated and therefore do not show the actual behavior during
+interruptions. The graph is hidden on small terminals. The dot next to `AUDIO`
+is green when the decoder detected a CW tone during the last update, red while
+transmitting, and gray otherwise. When Ollama is enabled, the dot next to `AI`
+is green during a request, red on error or invalid response, and gray when idle.
 
-## Trasmissione Morse
+The initial tone frequency is 600 Hz and the sample rate is 8000 Hz. Tune
+`--frequency` to the tone and, if necessary, adjust `--threshold` (minimum
+normalized amplitude) to exclude noise. The Goertzel detector uses a 14 ms
+window updated every 4 ms (32 samples at 8000 Hz), with separate activation and
+release thresholds also adapted to broadband noise. Increased selectivity
+attenuates tones far from the configured frequency: tune close to the received
+signal. Speed is estimated from recent signal timings; pulses that are too
+short are discarded. 8000 Hz is recommended for CW reception.
 
-Con acquisizione interattiva e stdin, stdout e stderr sullo stesso terminale
-in primo piano, la console `TRANSMIT` in basso permette di scrivere il messaggio;
-sui terminali piccoli usa il prompt compatto `TX❯`. Invio
-avvia la trasmissione, Backspace cancella l'ultimo carattere; massimo 512
-caratteri. Sono ammessi caratteri ASCII presenti nell'alfabeto Morse del
-programma, oltre a `=`, `+` e `-`. I caratteri non supportati vengono segnalati prima dell'invio.
-Le minuscole diventano maiuscole. Durante la trasmissione si può preparare
-un altro messaggio, ma bisogna attendere la fine prima di premere Invio.
-Le frecce su e giù richiamano i messaggi inviati nella sessione corrente;
-scorrendo oltre il più recente si torna al testo che si stava scrivendo.
-Le frecce sinistra e destra spostano il cursore nel testo TX.
+During interactive capture with `arecord`, use Page Up and Page Down to
+increase or decrease the tone frequency by 10 Hz. With `--status`, the current
+frequency appears in the status line. The keys require stdin, stdout and
+stderr on the same foreground terminal; they are inactive with `--stdin` or
+redirected output.
 
-Senza Hamlib, il tono viene riprodotto da `aplay` sul dispositivo `--output-device`, alla
-frequenza corrente. La velocità segue l'ultimo WPM ricevuto; prima di
-ricevere viene usato `--wpm`. Il testo trasmesso compare progressivamente
-in magenta nel testo continuo. La ricezione è sospesa durante l'invio e
-riparte al termine: eventuali segnali ricevuti nel frattempo vanno persi.
-Con Ollama il testo ricevuto in sospeso viene completato prima della
-trasmissione; il testo trasmesso non viene inviato al modello.
-Questa funzione genera soltanto audio: non controlla il PTT di una radio.
-Non è disponibile con `--stdin` o output reindirizzato.
+Press `Ctrl+N` to toggle the noise-reduction filter; `NR: ON/OFF` in the
+status line shows the selection. It is off at startup. The filter reduces
+false detections from broadband noise by comparing tone energy with total
+energy over an 8 ms window before deciding whether to decode a tone, making it
+less likely to reject slightly off-frequency signals. The bar measures the
+level before this check, so it does not change when NR is enabled. The filter
+does not modify the audio and may reject very weak CW signals; it does not
+remove interference on the same frequency.
 
-### Radio con Hamlib
+## Morse transmission
 
-Installare Hamlib, inclusi `rigctld` e, facoltativamente, `rigctl`. Su
-Debian/Ubuntu, gli strumenti sono disponibili nel pacchetto `libhamlib-utils`:
+Enter starts transmission, and
+Backspace deletes the previous character; the limit is 512 characters. ASCII
+characters present in the program's Morse alphabet are accepted, as well as
+`=`, `+` and `-`. Unsupported characters are reported before transmission.
+Lowercase is converted to uppercase. You can prepare another message while
+transmitting, but must wait for the end before pressing Enter.
+
+Up and down arrows recall messages sent in the current session; moving past the
+most recent restores the draft. Left and right arrows move the cursor in the
+TX text.
+
+Without Hamlib, `aplay` plays the tone at the current frequency on the ALSA
+playback device selected by `--output-device` (`default` by default). Speed
+follows the most recently received WPM; before
+receiving, `--wpm` is used. Transmitted text appears progressively in magenta
+in the continuous text. Reception is suspended during transmission and
+resumes afterward: signals received in the meantime are lost. With Ollama,
+pending received text is completed before transmission; transmitted text is
+not sent to the model. This feature generates audio only: it does not control
+a radio's PTT. It is unavailable with `--stdin` or redirected output.
+
+### Radio with Hamlib
+
+Install Hamlib, including `rigctld` and optionally `rigctl`. On Debian/Ubuntu,
+the tools are available in the `libhamlib-utils` package:
 
 ```console
 sudo apt install libhamlib-utils
 ```
 
-Per elencare i modelli disponibili:
+To list available models:
 
 ```console
 rigctl -l
 ```
 
-Per usare il generatore CW della radio e leggere frequenza e S-meter, avviare
-`rigctld` separatamente scegliendo modello, porta e velocità seriale. Per
-esempio, per un IC-7300 (modello Hamlib 3073), in un terminale:
+To use the radio's CW generator and read frequency and S-meter, start `rigctld`
+separately, selecting the model, port and serial speed. For example, for an
+IC-7300 (Hamlib model 3073), in one terminal:
 
 ```console
 rigctld -m 3073 -r /dev/ttyUSB0 -s 19200 -T 127.0.0.1
 ```
 
-Lasciando il server avviato, in un altro terminale eseguire dalla directory
-del progetto:
+Leave the server running and, in another terminal, run from the project
+directory:
 
 ```console
 ./target/release/cwvista --rigctld 127.0.0.1:4532 --status
 ```
 
-Il dispositivo e la velocità sono esempi: usare quelli configurati nella radio.
-`rigctl -l` elenca i modelli Hamlib. Il server rigctld non autentica i client:
-non esporlo su reti non fidate.
+The device and speed are examples: use those configured on your radio.
+`rigctl -l` lists Hamlib models. The rigctld server does not authenticate
+clients: do not expose it on untrusted networks.
 
-La barra mostra `RF` (frequenza VFO riportata dalla radio) e `Tone` (tono audio
-del decoder). Dopo la frequenza, `S.` mostra lo S-meter basato su `STRENGTH` di Hamlib,
-aggiornato circa ogni secondo: sotto S9 mostra un valore S approssimato a passi
-di 6 dB, sopra S9 mostra i dB aggiuntivi (`+100` indica 100 dB sopra S9;
-`>+999` indica oltre 999 dB). `S--` indica che la lettura non è
-supportata, `S?` che non è disponibile. Quando c'è spazio, la barra accanto al
-valore mostra il livello radio istantaneo, da -54 a +60 dB rispetto a S9;
-trattini indicano una lettura non disponibile. Dipende dalla radio e dalla calibrazione
-del backend; è distinto dal livello del tono audio. La frequenza RF usa punti per le migliaia e nasconde l'ultima
-cifra degli Hz, senza arrotondare: 28049100 Hz appare come `28.049.10`.
-Non calcola eventuali offset RIT/XIT o la frequenza TX in split.
-Se la lettura fallisce mostra `RF ?` e segnala l'errore.
+The bar shows `RF` (VFO frequency reported by the radio) and `Tone` (decoder
+audio tone). After the frequency, `S.` shows the S-meter based on Hamlib
+`STRENGTH`, updated approximately once per second: below S9 it shows an
+approximate S value in 6 dB steps; above S9 it shows additional dB (`+100`
+means 100 dB above S9; `>+999` means over 999 dB). `S--` means the reading is
+unsupported, and `S?` means it is unavailable. When there is room, the bar
+next to the value shows the instantaneous radio level from -54 to +60 dB
+relative to S9; dashes indicate an unavailable reading. This depends on the
+radio and backend calibration and is distinct from the audio tone level.
 
-Con `--rigctld` l'invio usa `send_morse`, non `aplay`; occorrono modo CW/CWR,
-full break-in e supporto Hamlib per lettura KEYSPD, invio, attesa e arresto CW.
-La velocità è quella impostata sulla radio, non il WPM ricevuto; non modificarla
-durante un messaggio. Il testo è accodato a blocchi di massimo 25 caratteri;
-parole più lunghe possono avere una pausa nel mezzo. Il testo visualizzato
-indica i caratteri accodati, non una conferma che siano già stati irradiati.
-La fine di ciascun blocco è stimata dalla velocità del keyer e verificata
-tramite `wait_morse`; questa stima non garantisce il completamento se i tempi
-effettivi della radio differiscono. La ricezione resta sospesa durante l'invio.
+The RF frequency uses dots as thousands separators and hides the last Hz
+digit without rounding: 28049100 Hz appears as `28.049.10`. It does not
+calculate any RIT/XIT offsets or split TX frequency. If the frequency read
+fails, it shows `RF ?` and reports the error.
 
-L'arresto CAT su interruzione o errore è **best-effort**: se CAT o rigctld
-non rispondono, la radio può continuare a trasmettere il testo già accodato.
-Il comando di attesa Hamlib può ritardare l'arresto; usare i controlli fisici
-della radio se necessario. Verificare modo, frequenza, collegamenti e carico
-appropriato prima di abilitare la trasmissione. Questa integrazione non è
-stata verificata su un IC-7300 reale.
+With `--rigctld`, transmission uses `send_morse`, not `aplay`; CW/CWR mode,
+full break-in, and Hamlib support for reading KEYSPD, sending, waiting for and
+stopping CW are required. Speed is set on the radio, not by received WPM; do
+not change it during a message. Text is queued in chunks of at most 25
+characters; longer words may have a pause in the middle. Displayed text
+indicates characters queued, not confirmation that they have already been
+transmitted. The end of each chunk is estimated from keyer speed and checked
+with `wait_morse`; this estimate does not guarantee completion if the radio's
+actual timing differs. Reception remains suspended during transmission.
 
-Per inviare audio da un'altra sorgente, usare PCM grezzo mono S16_LE alla
-frequenza indicata da `--rate`, ad esempio:
+CAT stopping on interruption or error is **best-effort**: if CAT or rigctld
+does not respond, the radio may continue transmitting text already queued.
+The Hamlib wait command can delay stopping; use the radio's physical controls
+if necessary. Check mode, frequency, connections and an appropriate load
+before enabling transmission. This integration has not been verified on a real
+IC-7300.
+
+To send audio from another source, use raw mono S16_LE PCM at the rate set by
+`--rate`, for example:
 
 ```console
 arecord -q -t raw -f S16_LE -c 1 -r 8000 | ./target/release/cwvista --stdin
 ```
 
-Con `--stdin` la fine del flusso termina il programma. WAV e altri formati
-con intestazione devono essere convertiti in PCM grezzo prima dell'uso.
+With `--stdin`, the program exits at end of stream. WAV and other formats with
+headers must be converted to raw PCM before use.
 
-## Correzione facoltativa con Ollama
+## Optional correction with Ollama
 
-Installare Ollama e avviare il server locale, se non è già attivo:
+Install Ollama and start the local server if it is not already running:
 
 ```console
 ollama serve
 ```
 
-Con il server attivo, in un altro terminale scaricare il modello:
+With the server running, download the model in another terminal:
 
 ```console
 ollama pull qwen2.5:0.5b
 ```
 
-Poi, dalla directory del progetto:
+Then, from the project directory:
 
 ```console
 ./target/release/cwvista --frequency 600 --status --ollama
 ```
 
-Il server deve essere attivo su `127.0.0.1:11434` (avviarlo con `ollama serve`
-se necessario). `--ollama-model NOME` permette di scegliere un altro modello
-installato; `--ollama-port N` cambia la porta locale. Le richieste restano
-locali e non usano proxy. Prima di iniziare la ricezione, cwvista verifica che
-Ollama sia raggiungibile e che il modello selezionato sia installato; in caso
-contrario termina con un messaggio di errore, senza scaricare il modello.
+The server must be running at `127.0.0.1:11434` (start it with `ollama serve`
+if necessary). `--ollama-model NAME` selects another installed model;
+`--ollama-port N` changes the local port. Requests remain local and do not use
+proxies. Before starting reception, cwvista checks that Ollama is reachable
+and that the selected model is installed; otherwise it exits with an error
+without downloading the model.
 
-Per esempio, per usare un modello diverso, prima scaricarlo:
+For example, to use a different model, download it first:
 
 ```console
 ollama pull qwen2.5:7b
 ```
 
-Poi avviare cwvista dalla directory del progetto:
+Then start cwvista from the project directory:
 
 ```console
 ./target/release/cwvista --frequency 600 --status --ollama --ollama-model qwen2.5:7b
 ```
 
-Sostituisci il nome in `--ollama-model` per scegliere un altro modello.
-Tutte le richieste usano `temperature: 0`, `top_p: 0.1`,
-`repeat_penalty: 1.2` e un contesto di 2048 token, per lasciare spazio al
-prompt; per Qwen3 viene disattivata anche la modalità thinking.
-I modelli più grandi richiedono più memoria e possono essere più lenti: se non
-riescono a tenere il passo, la coda può riempirsi.
+Replace the name in `--ollama-model` to choose another model. All requests use
+`temperature: 0`, `top_p: 0.1`, `repeat_penalty: 1.2` and a 2048-token context
+to leave room for the prompt; Qwen3 thinking mode is also disabled. Larger
+models require more memory and may be slower: if they cannot keep up, the
+queue may fill.
 
-Il prompt di sistema si trova in `ollama-prompt.md` nella directory corrente.
-Puoi modificarlo senza ricompilare: viene letto all'avvio con `--ollama`.
-Per usare un file diverso o avviare da un'altra directory, specifica
-`--ollama-prompt /percorso/prompt.md`. Un file mancante o vuoto causa un errore
-esplicito.
+The system prompt is in `ollama-prompt.md` in the current directory. You can
+edit it without recompiling: it is read at startup with `--ollama`. To use
+another file or start from another directory, specify
+`--ollama-prompt /path/to/prompt.md`. A missing or empty file causes an
+explicit error.
 
-Per esaminare le chiamate senza interferire con la schermata, attiva il log:
+To inspect calls without interfering with the screen, enable logging:
 
 ```console
 ./target/release/cwvista --frequency 600 --status --ollama --ollama-debug ollama-debug.log
 ```
 
-In un altro terminale, dalla stessa directory:
+In another terminal, from the same directory:
 
 ```console
 tail -f ollama-debug.log
 ```
 
-Il file contiene solo il testo inviato a Ollama e il testo restituito, anche
-quando la risposta viene rifiutata. Gli errori sono segnalati sul terminale.
-Viene aggiornato dopo ogni stringa e aggiunto in coda se
-esiste già; un nuovo file è creato con permessi riservati all'utente. Un file
-esistente mantiene i suoi permessi. Il log può contenere il testo ricevuto:
-proteggilo ed eliminalo quando non serve.
-Errori di apertura o scrittura del log interrompono il programma.
-Se Ollama restituisce una risposta incompleta o non valida, il testo originale
-della finestra viene conservato, viene mostrato un avviso e la decodifica continua.
+The file contains only the text sent to Ollama and the returned text, even
+when the response is rejected. Errors are reported on the terminal. The file
+is updated after each string and appended to if it already exists; a new file
+is created with user-only permissions. An existing file keeps its permissions.
+The log can contain received text: protect it and delete it when no longer
+needed. Failure to open or write the log terminates the program. If Ollama
+returns an incomplete or invalid response, the original window text is
+preserved, a warning is shown, and decoding continues.
 
-Il testo appare subito. Ollama riceve finestre sovrapposte di 25–40 caratteri:
-in genere si invia una finestra intorno ai 32 caratteri, preferendo il confine
-di una parola, e si conserva circa metà del testo per la finestra successiva.
-Una parola senza spazi può essere spezzata al limite di 40 caratteri. Dopo due
-secondi di inattività, o alla fine del flusso, si invia anche un blocco più
-breve e si chiude la finestra. La porzione sovrapposta rimane in attesa e
-viene corretta dalla finestra successiva prima di essere definitivamente
-emessa; il testo reindirizzato può quindi essere ritardato. La sovrapposizione
-offre contesto ma non garantisce la ricostruzione dei nominativi.
-Un thread separato esegue le richieste senza bloccare normalmente l'audio.
-Se la coda si riempie, il programma segnala il problema e termina. Se Ollama
-non è raggiungibile o risponde con un errore, viene conservato il testo
-originale e la richiesta successiva riprova automaticamente. Quando
-stdout non è il terminale condiviso con stderr, il testo viene invece scritto
-solo dopo la correzione, per consentirne il reindirizzamento.
-Sul terminale i blocchi in attesa di correzione sono giallo chiaro; dopo la
-risposta, le parole modificate o aggiunte diventano ciano brillante e quelle
-invariate tornano al colore normale. L'output reindirizzato non contiene codici
-colore.
+Text appears immediately. Ollama receives overlapping windows of 25–40
+characters: normally a window is sent at around 32 characters, preferably at
+a word boundary, and roughly half the text is retained for the next window.
+A word without spaces can be split at the 40-character limit. After two
+seconds of inactivity, or at end of stream, a shorter block is also sent and
+the window is closed. The overlapping portion remains pending and is corrected
+by the next window before being emitted; redirected text can therefore be
+delayed. Overlap provides context but does not guarantee callsign
+reconstruction.
 
-Il punto `AI` diventa verde durante una richiesta e torna grigio quando
-termina. Se Ollama non è raggiungibile, restituisce un errore oppure una
-risposta incompleta o non valida, diventa rosso fino alla richiesta successiva;
-il testo originale viene conservato. Con stdout
-reindirizzato, `--status` scrive `AI: elaborazione` su stderr a ogni richiesta.
+A separate worker sends requests without normally blocking audio. If the queue
+fills, the program reports the problem and exits. If Ollama is unreachable or
+returns an error, the original text is preserved and the next request retries
+automatically. When stdout is not the terminal shared with stderr, text is
+written only after correction to allow redirection.
 
-Il modello può modificare erroneamente parole, nominativi e numeri: verificare
-il risultato, specialmente per i dati radio importanti. Il prompt descrive i
-messaggi CW radioamatoriali e chiede di conservare nominativi, rapporti e
-abbreviazioni come CQ, RST, QTH, QSO e 73, senza espanderle. Il primo utilizzo può
-richiedere più tempo per caricare il modello. Il prompt chiede inoltre di
-convertire il rapporto abbreviato CW `5NN` in `599`.
+On the terminal, blocks awaiting correction are light yellow; after a response,
+changed or added words turn bright cyan and unchanged words return to their
+normal color. Redirected output contains no color codes.
 
-## Architettura
+The `AI` dot is green during a request and returns to gray when it finishes.
+If Ollama is unreachable, returns an error, or provides an incomplete or
+invalid response, it turns red until the next request and the original text is
+preserved. With redirected stdout, `--status` writes `AI: elaborazione` to
+stderr for each request.
 
-Il programma usa thread e canali per separare acquisizione, decodifica,
-visualizzazione e operazioni potenzialmente lente:
+The model may incorrectly change words, callsigns and numbers: check the
+result, especially for important radio data. The prompt describes amateur
+radio CW messages and asks the model to preserve callsigns, reports and
+abbreviations such as CQ, RST, QTH, QSO and 73 without expanding them. The
+first use may take longer while the model loads. The prompt also asks it to
+convert the abbreviated CW report `5NN` to `599`.
 
-1. **Acquisizione e decoder** — `src/main.rs` avvia `arecord` oppure legge
-   PCM da stdin; `src/decoder.rs` rileva il tono con Goertzel, soglie adattive
-   e filtro anti-fruscio opzionale. Il decoder interpreta impulsi e pause,
-   stima i WPM e invia i caratteri decodificati alla coda di output.
-2. **Livello e interfaccia** — un thread separato riceve le misure del tono e
-   aggiorna livello, picco e storico. `src/terminal.rs` gestisce la schermata,
-   il testo RX/TX, gli indicatori e la console di trasmissione; senza terminale
-   condiviso il testo viene emesso su stdout senza interfaccia grafica.
-3. **Correzione opzionale** — `src/correction.rs` invia finestre di testo al
-   server Ollama locale tramite un worker separato. Le risposte vengono
-   validate e riallineate alle porzioni ricevute; quelle incomplete o non
-   valide lasciano il testo originale.
-4. **Nominativi opzionali** — `src/callsign.rs` scarica e mantiene la cache
-   CTY in un thread separato; la schermata usa il database per riconoscere e
-   mostrare i nominativi ricevuti.
-5. **Comandi e trasmissione** — `src/tuning.rs` gestisce tastiera e cronologia;
-   `src/transmit.rs` genera il Morse audio. Con Hamlib, `src/rig.rs` comunica
-   con `rigctld` via TCP per frequenza, S-meter e keyer della radio. Durante
-   il TX la decodifica RX viene sospesa.
+## Architecture
 
-Alcune code sono limitate: se Ollama non riesce a tenere il passo e la sua coda
-si riempie, il programma segnala l'errore e si arresta.
+The program uses threads and channels to separate capture, decoding, display
+and potentially slow operations:
 
-## Test
+1. **Capture and decoder** — `src/main.rs` starts `arecord` or reads PCM from
+   stdin; `src/decoder.rs` detects the tone using Goertzel, adaptive thresholds
+   and optional noise reduction. The decoder interprets pulses and gaps,
+   estimates WPM and sends decoded characters to the output queue.
+2. **Level and interface** — a separate thread receives tone measurements and
+   updates level, peak and history. `src/terminal.rs` manages the screen,
+   RX/TX text, indicators and transmission console; without a shared terminal,
+   text is emitted to stdout without a graphical interface.
+3. **Optional correction** — `src/correction.rs` sends text windows to the
+   local Ollama server through a separate worker. Responses are validated and
+   aligned with received portions; incomplete or invalid responses leave the
+   original text unchanged.
+4. **Optional callsigns** — `src/callsign.rs` downloads and maintains the CTY
+   cache in a separate thread; the screen uses the database to recognize and
+   show received callsigns.
+5. **Commands and transmission** — `src/tuning.rs` handles the keyboard and
+   history; `src/transmit.rs` generates audio Morse. With Hamlib, `src/rig.rs`
+   communicates with `rigctld` over TCP for radio frequency, S-meter and
+   keyer. RX decoding is suspended during TX.
+
+Some queues are bounded: if Ollama cannot keep up and its queue fills, the
+program reports the error and stops.
+
+## Tests
 
 ```console
 cargo test
 ```
 
-Se i componenti Rust `rustfmt` e `clippy` sono installati, si possono eseguire
-anche:
+If the Rust components `rustfmt` and `clippy` are installed, you can also run:
 
 ```console
 cargo fmt --check
@@ -477,6 +475,6 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-## Licenza
+## License
 
 [MIT](LICENSE).

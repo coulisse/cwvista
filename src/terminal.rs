@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
-use crate::callsign::Database;
+use crate::callsign::{self, Database};
 use crate::correction::{Phase, Status};
 use unicode_width::UnicodeWidthChar;
 
@@ -108,7 +108,7 @@ pub struct Display {
     mycallsign: Option<String>,
     callsigns: Option<Database>,
     callsign_marks: Vec<bool>,
-    callsign_info: String,
+    callsign_info: Vec<String>,
     recent_callsigns: Vec<(String, String)>,
     callsign_corrections: Vec<(String, String)>,
     callsign_error: Option<String>,
@@ -141,7 +141,7 @@ impl Display {
             mycallsign: None,
             callsigns: None,
             callsign_marks: Vec::new(),
-            callsign_info: String::new(),
+            callsign_info: Vec::new(),
             recent_callsigns: Vec::new(),
             callsign_corrections: Vec::new(),
             callsign_error: None,
@@ -213,7 +213,14 @@ impl Display {
 
     pub fn enable_callsigns(&mut self) {
         self.callsigns_enabled = true;
-        self.callsign_info = "Loading callsign database...".into();
+        self.refresh_cache_info();
+    }
+
+    fn refresh_cache_info(&mut self) {
+        self.callsign_info = match callsign::cache_path() {
+            Ok(path) => callsign::cache_information(&path).into(),
+            Err(error) => vec![format!("CTY cache path unavailable: {error}")],
+        };
     }
 
     pub fn set_mycallsign(&mut self, callsign: Option<String>) {
@@ -225,7 +232,7 @@ impl Display {
             Ok(database) => {
                 self.callsigns = Some(database);
                 self.callsign_error = None;
-                self.callsign_info.clear();
+                self.refresh_cache_info();
                 self.update_callsigns();
             }
             Err(error) => self.callsign_error = Some(error),
@@ -317,11 +324,6 @@ impl Display {
         }
         self.callsign_corrections.clear();
         self.recent_callsigns = slots;
-        self.callsign_info = if self.recent_callsigns.is_empty() {
-            "Waiting for callsigns...".into()
-        } else {
-            String::new()
-        };
     }
 
     pub fn finish_callsign(&mut self) -> io::Result<()> {
@@ -690,6 +692,29 @@ impl Display {
             line.write(" ", "\x1b[2m")?;
             line.write(&graph, "\x1b[1;36m")?;
         }
+        let mut cache_lines = Vec::new();
+        if self.recent_callsigns.is_empty() {
+            let info: Vec<_> = if self.callsign_error.is_some() && self.callsign_info.len() >= 2 {
+                vec![&self.callsign_info[1], &self.callsign_info[0]]
+            } else {
+                self.callsign_info.iter().collect()
+            };
+            for text in info {
+                let mut row = String::new();
+                let mut row_width = 0;
+                for character in text.chars() {
+                    let character = if character.is_control() { '?' } else { character };
+                    let char_width = character.width().unwrap_or(0);
+                    if row_width + char_width > width {
+                        cache_lines.push(std::mem::take(&mut row));
+                        row_width = 0;
+                    }
+                    row.push(character);
+                    row_width += char_width;
+                }
+                cache_lines.push(row);
+            }
+        }
         for index in 0..info_rows {
             write!(output, "\x1b[{};1H", index + graph_rows + 2)?;
             let mut line = StatusLine::new(output, width);
@@ -704,10 +729,11 @@ impl Display {
             if index == 0 {
                 if let Some(error) = &self.callsign_error {
                     let message = if self.callsigns.is_some() {
-                        let info = entry
-                            .map(|(_, info)| info.as_str())
-                            .unwrap_or(&self.callsign_info);
-                        format!("CTY! {info} · {error}")
+                        if let Some((_, info)) = entry {
+                            format!("CTY! {info} · {error}")
+                        } else {
+                            format!("CTY! {error}")
+                        }
                     } else {
                         format!("CTY: {error}")
                     };
@@ -722,13 +748,11 @@ impl Display {
                 } else {
                     line.write(info, "\x1b[0m")?;
                 }
-            } else if index == 0 {
-                let style = if self.callsign_info == "Waiting for callsigns..." {
-                    "\x1b[3;2m"
-                } else {
-                    "\x1b[0m"
-                };
-                line.write(&self.callsign_info, style)?;
+            } else if self.recent_callsigns.is_empty() {
+                let offset = usize::from(self.callsign_error.is_some());
+                if let Some(text) = index.checked_sub(offset).and_then(|i| cache_lines.get(i)) {
+                    line.write(text, "\x1b[3;2m")?;
+                }
             }
         }
         if separator_rows > 0 {
@@ -1216,11 +1240,54 @@ mod tests {
         );
         display.update_callsigns();
         assert!(!display.callsign_marks.iter().any(|marked| *marked));
-        assert_eq!(display.callsign_info, "Waiting for callsigns...");
+        assert!(display.recent_callsigns.is_empty());
         display.word_complete = true;
         display.update_callsigns();
         assert!(display.callsign_marks.iter().all(|marked| *marked));
-        assert!(display.callsign_info.is_empty());
+        assert_eq!(display.recent_callsigns.len(), 1);
+    }
+
+    #[test]
+    fn cache_details_wrap_and_disappear_when_callsign_arrives() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_callsigns();
+        let path = format!("/tmp/{}END", "x".repeat(45));
+        display.callsign_info = vec![
+            "CTY updated: 2026-11-30 19:00".into(),
+            format!("CTY file: {path}"),
+        ];
+        let mut output = Vec::new();
+        display.render(&mut output, 40, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("CTY updated: 2026-11-30 19:00"));
+        let (_, after_first) = output.split_once("\x1b[3;1H").unwrap();
+        let (first, after_second) = after_first.split_once("\x1b[4;1H").unwrap();
+        let (second, _) = after_second.split_once("\x1b[5;1H").unwrap();
+        let path_text = format!("{first}{second}")
+            .replace("\x1b[3;2m", "")
+            .replace("\x1b[0m", "");
+        assert_eq!(path_text, format!("CTY file: {path}"));
+        assert!(!output.contains("Waiting for callsigns"));
+
+        display.callsign_error = Some("download failed".into());
+        let mut output = Vec::new();
+        display.render(&mut output, 40, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("CTY: download failed"));
+        assert!(output.contains("CTY file: /tmp/"));
+
+        display.callsign_error = None;
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        display.text.extend(
+            "IZ1ABC ".chars().enumerate().map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.update_callsigns();
+        let mut output = Vec::new();
+        display.render(&mut output, 80, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("IZ1ABC"));
+        assert!(!output.contains("CTY updated:"));
+        assert!(!output.contains("CTY file:"));
     }
 
     #[test]
@@ -1373,12 +1440,14 @@ mod tests {
     fn reserves_callsign_rows_even_when_empty_and_preserves_a_text_row() {
         let mut display = Display::new(false, 600.0);
         display.enable_callsigns();
+        display.callsign_info = vec!["CTY updated: not downloaded".into(), "CTY file: /tmp/cty.dat".into()];
         let mut bytes = Vec::new();
         display.render(&mut bytes, 80, 8).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
         assert!(rendered.contains("\x1b[2;1H"));
-        assert!(rendered.contains("\x1b[3;1H\x1b[0mLoading callsign database..."));
-        assert!(rendered.contains("\x1b[4;1H\x1b[5;1H\x1b[6;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[3;1H\x1b[3;2mCTY updated: not downloaded"));
+        assert!(rendered.contains("\x1b[4;1H\x1b[3;2mCTY file: /tmp/cty.dat"));
+        assert!(rendered.contains("\x1b[5;1H\x1b[6;1H\x1b[0;36m─ RX / TX "));
         assert!(rendered.contains("\x1b[7;1H"));
 
         let mut bytes = Vec::new();

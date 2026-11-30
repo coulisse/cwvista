@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
@@ -209,13 +209,52 @@ impl Database {
     }
 }
 
-fn cache_path() -> io::Result<PathBuf> {
+pub fn cache_path() -> io::Result<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|path| Path::new(path).is_absolute())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .ok_or_else(|| io::Error::other("HOME e XDG_CACHE_HOME non impostati"))?;
+    let base = if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir()?.join(base)
+    };
     Ok(base.join("cwcli").join("cty_wt_mod.dat"))
+}
+
+pub fn cache_information(path: &Path) -> [String; 2] {
+    let updated = match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+        Ok(time) => match format_local_time(time) {
+            Ok(date) => date,
+            Err(error) => format!("unavailable ({error})"),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "not downloaded".into(),
+        Err(error) => format!("unavailable ({error})"),
+    };
+    [
+        format!("CTY updated: {updated}"),
+        format!("CTY file: {}", path.display()),
+    ]
+}
+
+fn format_local_time(time: SystemTime) -> io::Result<String> {
+    let seconds = time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|error| io::Error::other(format!("invalid modification time: {error}")))?
+        .as_secs()
+        .try_into()
+        .map_err(|_| io::Error::other("modification time out of range"))?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // localtime_r initializes the output structure on success.
+    let result = unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) };
+    if result.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let local = unsafe { local.assume_init() };
+    Ok(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min,
+    ))
 }
 
 fn read_database(path: &Path) -> Result<Database, String> {
@@ -230,19 +269,53 @@ fn read_database(path: &Path) -> Result<Database, String> {
     Database::parse(&data)
 }
 
-fn stop_child(child: &mut Child) -> Result<(), String> {
-    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        if let Err(error) = child.kill() {
-            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-                return Err(error.to_string());
-            }
-        }
+fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let response = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::Status(status, _) => format!("download CTY fallito: HTTP {status}"),
+            error => format!("download CTY fallito: {error}"),
+        })?;
+    if !(200..300).contains(&response.status()) {
+        return Err(format!("download CTY fallito: HTTP {}", response.status()));
     }
-    child.wait().map_err(|e| e.to_string())?;
-    Ok(())
+    let mut data = Vec::new();
+    response.into_reader().take(MAX_FILE + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("download CTY fallito: {error}"))?;
+    if data.len() as u64 > MAX_FILE {
+        return Err("download CTY troppo grande".into());
+    }
+    Ok(data)
 }
 
 fn download(path: &Path, stop: &AtomicBool) -> Result<Database, String> {
+    download_from(URL, path, stop)
+}
+
+fn download_from(url: &str, path: &Path, stop: &AtomicBool) -> Result<Database, String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err("aggiornamento interrotto".into());
+    }
+    let url = url.to_owned();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = sender.send(fetch(&url));
+    });
+    let data = loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("aggiornamento interrotto".into());
+        }
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => break result?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err("thread download CTY terminato".into()),
+        }
+    };
     let parent = path.parent().ok_or("percorso cache non valido")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let nonce = SystemTime::now()
@@ -250,56 +323,17 @@ fn download(path: &Path, stop: &AtomicBool) -> Result<Database, String> {
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temp = parent.join(format!(".cty-{}-{nonce}.tmp", std::process::id()));
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|e| e.to_string())?;
     let result = (|| {
-        let mut child = Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "15",
-                "--max-filesize",
-                "5000000",
-                URL,
-            ])
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("impossibile avviare curl: {e}"))?;
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                stop_child(&mut child)?;
-                return Err("aggiornamento interrotto".into());
-            }
-            let size = match fs::metadata(&temp) {
-                Ok(metadata) => metadata.len(),
-                Err(error) => {
-                    stop_child(&mut child)?;
-                    return Err(error.to_string());
-                }
-            };
-            if size > MAX_FILE {
-                stop_child(&mut child)?;
-                return Err("download CTY troppo grande".into());
-            }
-            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                if !output.status.success() {
-                    return Err(format!(
-                        "download CTY fallito: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ));
-                }
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        file.write_all(&data).map_err(|e| format!("scrittura cache CTY: {e}"))?;
         let db = read_database(&temp)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err("aggiornamento interrotto".into());
+        }
         fs::rename(&temp, path).map_err(|e| format!("salvataggio cache CTY: {e}"))?;
         Ok(db)
     })();
@@ -372,6 +406,9 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Instant;
 
     const SAMPLE: &str = "\
 # sample
@@ -384,6 +421,147 @@ Spain: 14: 37: EU: 40.0: 3.0: -1: EA:
 France: 14: 27: EU: 46.0: -2.0: -1: F:
  F;
 ";
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("cwvista-cty-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn serve_once(status: &str, body: Vec<u8>) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cty", listener.local_addr().unwrap());
+        let status = status.to_owned();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            let _ = stream.write_all(&body);
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn cache_information_shows_path_and_modification_time() {
+        let dir = TestDir::new();
+        let path = dir.0.join("cty.dat");
+        let missing = cache_information(&path);
+        assert_eq!(missing[0], "CTY updated: not downloaded");
+        assert_eq!(missing[1], format!("CTY file: {}", path.display()));
+        fs::write(&path, SAMPLE).unwrap();
+        let present = cache_information(&path);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(present[0], format!("CTY updated: {}", format_local_time(modified).unwrap()));
+        assert_eq!(present[1], missing[1]);
+    }
+
+    #[test]
+    fn download_validates_before_replacing_cache() {
+        let dir = TestDir::new();
+        let path = dir.0.join("cty.dat");
+        fs::write(&path, SAMPLE).unwrap();
+        let stop = AtomicBool::new(false);
+        for (status, body, expected) in [
+            ("200 OK", b"<html>invalid</html>".to_vec(), "CTY"),
+            ("500 Internal Server Error", Vec::new(), "HTTP"),
+            ("200 OK", vec![b'x'; MAX_FILE as usize + 1], "troppo grande"),
+        ] {
+            let (url, server) = serve_once(status, body);
+            let error = match download_from(&url, &path, &stop) {
+                Ok(_) => panic!("invalid download accepted"),
+                Err(error) => error,
+            };
+            server.join().unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
+        let (url, server) = serve_once("200 OK", SAMPLE.replace("Italy:", "Italia:").into_bytes());
+        let db = download_from(&url, &path, &stop).unwrap();
+        server.join().unwrap();
+        assert_eq!(db.lookup("IZ1XYZ").unwrap().country, "Italia");
+        assert!(fs::read_to_string(&path).unwrap().contains("Italia:"));
+    }
+
+    #[test]
+    fn stalled_download_can_be_stopped_without_changing_cache() {
+        let dir = TestDir::new();
+        let path = dir.0.join("cty.dat");
+        fs::write(&path, SAMPLE).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cty", listener.local_addr().unwrap());
+        let (accepted, ready) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            accepted.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_path = path.clone();
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            finished.send(download_from(&url, &worker_path, &worker_stop)).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let start = Instant::now();
+        let outcome = result.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(outcome, Err(ref error) if error == "aggiornamento interrotto"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn truncated_download_does_not_replace_cache() {
+        let dir = TestDir::new();
+        let path = dir.0.join("cty.dat");
+        fs::write(&path, SAMPLE).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cty", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            let body = SAMPLE.replace("Italy:", "Italia:");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 100
+            ).unwrap();
+        });
+        let result = download_from(&url, &path, &AtomicBool::new(false));
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires Internet access to the public CTY database"]
+    fn downloads_public_database_over_https() {
+        let data = fetch(URL).unwrap();
+        let db = Database::parse(std::str::from_utf8(&data).unwrap()).unwrap();
+        assert!(db.lookup("IZ1XYZ").is_some());
+    }
 
     #[test]
     fn longest_prefix_exact_and_override_fields() {

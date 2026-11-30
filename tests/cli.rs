@@ -214,6 +214,9 @@ fn rejects_truncated_pcm_and_invalid_options() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--output-device"));
+    let output = run_with_input(&["--stdin", "--output-device", "null"], &audio(8000, 20.0));
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"SOS SOS");
     for callsign in ["", "NOTACALL", "IZ1AAA/P", "IZ 1AAA"] {
         let output = run_with_input(&["--stdin", "--mycallsign", callsign], &[]);
         assert!(!output.status.success());

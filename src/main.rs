@@ -50,7 +50,7 @@ Pagina Su/Giu +/-10 Hz, frecce sinistra/destra cursore, su/giu cronologia TX;
 Ctrl+N attiva/disattiva NR.
 La trasmissione audio usa l'ultimo WPM ricevuto, o --wpm prima della ricezione;
 con --rigctld usa il keyer e la velocita impostata sulla radio.
---callsigns richiede curl e un terminale condiviso per stdout e stderr.
+--callsigns richiede una connessione Internet e un terminale condiviso per stdout e stderr.
 Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; finestre sovrapposte
 di 25..40 caratteri, oppure blocchi brevi dopo 2 secondi di inattivita.
 ";
@@ -109,13 +109,13 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .ok_or_else(|| format!("{arg}: valore mancante"))?;
                 match arg.as_str() {
                     "--device" => config.device = value,
+                    "--output-device" => config.output_device = value,
                     "--mycallsign" => {
                         if !callsign::plausible_base_callsign(&value) {
                             return Err("--mycallsign: nominativo base non valido".into());
                         }
                         config.mycallsign = Some(value.to_ascii_uppercase());
                     }
-                    "--output-device" => config.output_device = value,
                     "--ollama-model" => config.ollama_model = value,
                     "--ollama-prompt" => config.ollama_prompt = value.into(),
                     "--ollama-debug" => config.ollama_debug = Some(value.into()),
