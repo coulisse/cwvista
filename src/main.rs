@@ -50,6 +50,7 @@ Audio: mono, PCM firmato 16 bit little-endian. Il testo decodificato va su stdou
 Durante la cattura interattiva: scrivere e premere Invio per trasmettere CW;
 Pagina Su/Giu +/-10 Hz, frecce sinistra/destra cursore, su/giu cronologia TX;
 Ctrl+N attiva/disattiva NR.
+Digitare /HELP nel campo TX per i comandi della videata; // trasmette / iniziale.
 La trasmissione audio usa l'ultimo WPM ricevuto, o --wpm prima della ricezione;
 con --rigctld usa il keyer e la velocita impostata sulla radio.
 --callsigns richiede una connessione Internet e un terminale condiviso per stdout e stderr.
@@ -1243,7 +1244,33 @@ fn run(config: Config) -> io::Result<()> {
                                 }
                             }
                             tuning::Key::Enter => {
-                                let error = match transmit::normalize(&input) {
+                                let submission = tuning::parse_submission(&input);
+                                if let tuning::Submission::Command(command) = submission {
+                                    input.clear();
+                                    cursor = 0;
+                                    if let Some(display) = &display {
+                                        let mut display = display
+                                            .lock()
+                                            .map_err(|_| io::Error::other("blocco output danneggiato"))?;
+                                        display.screen_command(command);
+                                        display.input(&input, cursor, None)?;
+                                    }
+                                    continue;
+                                }
+                                let text = match submission {
+                                    tuning::Submission::Transmit(text) => text,
+                                    tuning::Submission::UnknownCommand => {
+                                        if let Some(display) = &display {
+                                            display
+                                                .lock()
+                                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                                .input(&input, cursor, Some("Comando sconosciuto: /HELP".into()))?;
+                                        }
+                                        continue;
+                                    }
+                                    tuning::Submission::Command(_) => unreachable!(),
+                                };
+                                let error = match transmit::normalize(text) {
                                     Err(error) => Some(error),
                                     Ok(text) => {
                                         if busy
@@ -1262,7 +1289,11 @@ fn run(config: Config) -> io::Result<()> {
                                                     "thread decoder terminato",
                                                 ));
                                             }
-                                            history.record(text);
+                                            if input.trim().starts_with("//") {
+                                                history.record(input.trim().to_owned());
+                                            } else {
+                                                history.record(text);
+                                            }
                                             input.clear();
                                             cursor = 0;
                                             None

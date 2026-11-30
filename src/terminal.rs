@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::callsign::{self, Database};
 use crate::correction::{Phase, Status};
+use crate::tuning::ScreenCommand;
 use unicode_width::UnicodeWidthChar;
 
 const HISTORY_LIMIT: usize = 100_000;
@@ -97,6 +98,7 @@ pub struct Display {
     peak: f64,
     peak_until: Option<Instant>,
     signal_history: VecDeque<(Instant, f64)>,
+    signal_history_since: Option<Instant>,
     wpm: u32,
     frequency: f64,
     radio_frequency: Option<Option<u64>>,
@@ -110,6 +112,7 @@ pub struct Display {
     callsign_marks: Vec<bool>,
     callsign_info: Vec<String>,
     recent_callsigns: Vec<(String, String)>,
+    callsigns_since: u64,
     callsign_corrections: Vec<(String, String)>,
     callsign_error: Option<String>,
     last_character: Option<Instant>,
@@ -117,6 +120,7 @@ pub struct Display {
     input: Option<String>,
     input_cursor: usize,
     input_error: Option<String>,
+    help_visible: bool,
     transmitting: bool,
 }
 
@@ -130,6 +134,7 @@ impl Display {
             peak: 0.0,
             peak_until: None,
             signal_history: VecDeque::new(),
+            signal_history_since: None,
             wpm: 0,
             frequency,
             radio_frequency: None,
@@ -143,6 +148,7 @@ impl Display {
             callsign_marks: Vec::new(),
             callsign_info: Vec::new(),
             recent_callsigns: Vec::new(),
+            callsigns_since: 0,
             callsign_corrections: Vec::new(),
             callsign_error: None,
             last_character: None,
@@ -150,6 +156,7 @@ impl Display {
             input: None,
             input_cursor: 0,
             input_error: None,
+            help_visible: false,
             transmitting: false,
         }
     }
@@ -159,10 +166,37 @@ impl Display {
     }
 
     pub fn input(&mut self, input: &str, cursor: usize, error: Option<String>) -> io::Result<()> {
+        if !input.is_empty() {
+            self.help_visible = false;
+        }
         self.input = Some(input.to_owned());
         self.input_cursor = cursor;
         self.input_error = error;
         self.draw()
+    }
+
+    pub fn screen_command(&mut self, command: ScreenCommand) {
+        self.help_visible = false;
+        match command {
+            ScreenCommand::Clear => {
+                self.text.clear();
+                self.callsign_marks.clear();
+                self.callsign_corrections.clear();
+                self.last_character = None;
+                self.word_complete = false;
+            }
+            ScreenCommand::ClearCalls => {
+                self.recent_callsigns.clear();
+                self.callsign_corrections.clear();
+                self.callsigns_since = self.next_source;
+            }
+            ScreenCommand::ClearAudio => {
+                self.signal_history.clear();
+                self.signal_history_since = Some(Instant::now());
+            }
+            ScreenCommand::Redraw => {}
+            ScreenCommand::Help => self.help_visible = true,
+        }
     }
 
     pub fn transmit_start(&mut self) -> io::Result<()> {
@@ -280,6 +314,10 @@ impl Display {
                 if let Some(entity) = database.lookup(&token).filter(|_| !pending || already_shown) {
                     if !pending {
                         self.callsign_marks[start..end].fill(true);
+                    }
+                    if !text[start..end].iter().any(|entry| entry.0 >= self.callsigns_since) {
+                        start = end;
+                        continue;
                     }
                     let longitude = entity
                         .longitude
@@ -472,6 +510,9 @@ impl Display {
 
     fn update_signal_history(&mut self, samples: &[(Instant, f64)]) {
         for &sample in samples {
+            if self.signal_history_since.is_some_and(|since| sample.0 <= since) {
+                continue;
+            }
             self.signal_history.push_back(sample);
             if self.signal_history.len() > SIGNAL_SAMPLES {
                 self.signal_history.pop_front();
@@ -763,66 +804,81 @@ impl Display {
         }
         write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2)?;
 
-        let mut row_starts = VecDeque::from([0]);
-        let mut column = 0;
-        for (index, (_, character, _)) in self.text.iter().enumerate() {
-            if *character == '\n' {
-                row_starts.push_back(index + 1);
-                column = 0;
-            } else {
+        if self.help_visible {
+            for (index, text) in [
+                "Commands (type to close):",
+                "/CLEAR       Clear RX/TX text",
+                "/CLEAR CALLS Clear callsigns",
+                "/CLEAR AUDIO Clear audio graph",
+                "/REDRAW      Redraw the screen",
+                "/HELP        Show this help",
+                "//text       Transmit /text",
+            ].iter().take(height).enumerate() {
+                write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2 + index)?;
+                StatusLine::new(output, width).write(text, "\x1b[0;36m")?;
+            }
+        } else {
+            let mut row_starts = VecDeque::from([0]);
+            let mut column = 0;
+            for (index, (_, character, _)) in self.text.iter().enumerate() {
+                if *character == '\n' {
+                    row_starts.push_back(index + 1);
+                    column = 0;
+                } else {
+                    if column >= width {
+                        row_starts.push_back(index);
+                        column = 0;
+                    }
+                    column += character.width().unwrap_or(0).max(1);
+                }
+                if row_starts.len() > height {
+                    row_starts.pop_front();
+                }
+            }
+            let start = *row_starts.front().unwrap_or(&0);
+            let mut current_style = TextStyle::Normal;
+            let mut current_green = false;
+            let mut column = 0;
+            for (index, (_, character, style)) in self.text.iter().skip(start).enumerate() {
+                if *character == '\n' {
+                    write!(output, "\r\n")?;
+                    column = 0;
+                    continue;
+                }
                 if column >= width {
-                    row_starts.push_back(index);
+                    write!(output, "\r\n")?;
                     column = 0;
                 }
+                let green = self
+                    .callsign_marks
+                    .get(start + index)
+                    .copied()
+                    .unwrap_or(false)
+                    && !matches!(*style, TextStyle::Pending | TextStyle::Transmitted);
+                if *style != current_style || green != current_green {
+                    write!(
+                        output,
+                        "{}",
+                        if green {
+                            "\x1b[1;92m"
+                        } else {
+                            match style {
+                                TextStyle::Normal => "\x1b[0m",
+                                TextStyle::Pending => "\x1b[1;93m",
+                                TextStyle::Changed => "\x1b[0;96m",
+                                TextStyle::Transmitted => "\x1b[0;95m",
+                            }
+                        }
+                    )?;
+                    current_style = *style;
+                    current_green = green;
+                }
+                write!(output, "{character}")?;
                 column += character.width().unwrap_or(0).max(1);
             }
-            if row_starts.len() > height {
-                row_starts.pop_front();
+            if current_style != TextStyle::Normal || current_green {
+                write!(output, "\x1b[0m")?;
             }
-        }
-        let start = *row_starts.front().unwrap_or(&0);
-        let mut current_style = TextStyle::Normal;
-        let mut current_green = false;
-        let mut column = 0;
-        for (index, (_, character, style)) in self.text.iter().skip(start).enumerate() {
-            if *character == '\n' {
-                write!(output, "\r\n")?;
-                column = 0;
-                continue;
-            }
-            if column >= width {
-                write!(output, "\r\n")?;
-                column = 0;
-            }
-            let green = self
-                .callsign_marks
-                .get(start + index)
-                .copied()
-                .unwrap_or(false)
-                && !matches!(*style, TextStyle::Pending | TextStyle::Transmitted);
-            if *style != current_style || green != current_green {
-                write!(
-                    output,
-                    "{}",
-                    if green {
-                        "\x1b[1;92m"
-                    } else {
-                        match style {
-                            TextStyle::Normal => "\x1b[0m",
-                            TextStyle::Pending => "\x1b[1;93m",
-                            TextStyle::Changed => "\x1b[0;96m",
-                            TextStyle::Transmitted => "\x1b[0;95m",
-                        }
-                    }
-                )?;
-                current_style = *style;
-                current_green = green;
-            }
-            write!(output, "{character}")?;
-            column += character.width().unwrap_or(0).max(1);
-        }
-        if current_style != TextStyle::Normal || current_green {
-            write!(output, "\x1b[0m")?;
         }
         if input_rows > 0 {
             if input_rows == 2 {
@@ -1053,6 +1109,88 @@ fn terminal_size() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_text_preserves_callsigns_and_rejects_stale_corrections() {
+        let mut display = Display::new(true, 600.0);
+        display.text.extend("OLD".chars().enumerate().map(|(i, c)| {
+            (i as u64, c, TextStyle::Pending)
+        }));
+        display.next_source = 3;
+        display.recent_callsigns.push(("IZ1ABC".into(), "info".into()));
+        display.noise_filter = true;
+        display.screen_command(ScreenCommand::Clear);
+        assert!(display.text.is_empty());
+        assert_eq!(display.recent_callsigns.len(), 1);
+        assert!(display.noise_filter);
+        assert_eq!(display.next_source, 3);
+
+        display.text.push_back((3, 'N', TextStyle::Normal));
+        assert!(!display.replace_text(0, 3, "OLD AGAIN"));
+        assert_eq!(display.text.iter().map(|(_, c, _)| c).collect::<String>(), "N");
+    }
+
+    #[test]
+    fn cleared_callsigns_do_not_return_until_received_again() {
+        let mut display = Display::new(true, 600.0);
+        display.enable_callsigns();
+        display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
+        for c in "IZ1ABC ".chars() {
+            display.text.push_back((display.next_source, c, TextStyle::Normal));
+            display.next_source += 1;
+        }
+        display.update_callsigns();
+        assert_eq!(display.recent_callsigns.len(), 1);
+        display.screen_command(ScreenCommand::ClearCalls);
+        display.update_callsigns();
+        assert!(display.recent_callsigns.is_empty());
+        assert!(display.replace_text(0, 6, "IZ1XYZ"));
+        display.update_callsigns();
+        assert!(display.recent_callsigns.is_empty());
+
+        for c in " IZ1ABC ".chars() {
+            display.text.push_back((display.next_source, c, TextStyle::Normal));
+            display.next_source += 1;
+        }
+        display.update_callsigns();
+        assert_eq!(display.recent_callsigns[0].0, "IZ1ABC");
+    }
+
+    #[test]
+    fn clear_audio_drops_queued_samples_without_resetting_meter() {
+        let mut display = Display::new(false, 600.0);
+        let old = Instant::now();
+        display.signal_history.push_back((old, 0.3));
+        display.level = 0.4;
+        display.peak = 0.5;
+        display.screen_command(ScreenCommand::ClearAudio);
+        display.update_signal_history(&[(old, 0.3)]);
+        assert!(display.signal_history.is_empty());
+        assert_eq!(display.level, 0.4);
+        assert_eq!(display.peak, 0.5);
+        let new = display.signal_history_since.unwrap() + Duration::from_millis(1);
+        display.update_signal_history(&[(new, 0.2)]);
+        assert_eq!(display.signal_history.len(), 1);
+    }
+
+    #[test]
+    fn help_overlay_preserves_received_text_and_is_dismissed_by_typing() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_input();
+        display.text.push_back((0, 'X', TextStyle::Normal));
+        display.screen_command(ScreenCommand::Help);
+        let mut output = Vec::new();
+        display.render(&mut output, 100, 15).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("/CLEAR CALLS"));
+        assert!(output.contains("/CLEAR AUDIO"));
+        assert!(output.contains("/REDRAW"));
+        assert!(output.contains("//text"));
+        assert_eq!(display.text.len(), 1);
+        display.input("C", 1, None).unwrap();
+        assert!(!display.help_visible);
+        assert_eq!(display.text.len(), 1);
+    }
 
     #[test]
     fn incomplete_reply_preserves_source_ids_for_overlapping_corrections() {

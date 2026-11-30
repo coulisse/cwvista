@@ -289,6 +289,19 @@ Up and down arrows recall messages sent in the current session; moving past the
 most recent restores the draft. Left and right arrows move the cursor in the
 TX text.
 
+The TX input also accepts these case-insensitive screen commands. Press Enter
+to run them; they are not transmitted:
+
+- `/CLEAR` clears the displayed RX/TX text, but keeps settings and callsigns.
+- `/CLEAR CALLS` clears the recent callsigns until new ones are received.
+- `/CLEAR AUDIO` clears the audio graph history, without resetting the meter.
+- `/REDRAW` redraws the screen without clearing its contents.
+- `/HELP` shows this command list; start typing to close it.
+
+Unknown commands are reported without transmitting. To transmit text beginning
+with `/`, enter two leading slashes, for example `//P`; it is sent as `/P`.
+Screen commands do not interrupt an ongoing transmission.
+
 Without Hamlib, `aplay` plays the tone at the current frequency on the ALSA
 playback device selected by `--output-device` (`default` by default). Speed
 follows the most recently received WPM; before

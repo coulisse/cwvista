@@ -49,6 +49,51 @@ pub enum Key {
     InvalidInput,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScreenCommand {
+    Clear,
+    ClearCalls,
+    ClearAudio,
+    Redraw,
+    Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Submission<'a> {
+    Command(ScreenCommand),
+    Transmit(&'a str),
+    UnknownCommand,
+}
+
+pub fn parse_submission(input: &str) -> Submission<'_> {
+    let input = input.trim();
+    if input.starts_with("//") {
+        return Submission::Transmit(&input[1..]);
+    }
+    if !input.starts_with('/') {
+        return Submission::Transmit(input);
+    }
+    let words: Vec<_> = input.split_ascii_whitespace().collect();
+    let matches = |expected: &[&str]| {
+        words.len() == expected.len()
+            && words.iter().zip(expected).all(|(word, expected)| word.eq_ignore_ascii_case(expected))
+    };
+    let command = if matches(&["/CLEAR"]) {
+        ScreenCommand::Clear
+    } else if matches(&["/CLEAR", "CALLS"]) {
+        ScreenCommand::ClearCalls
+    } else if matches(&["/CLEAR", "AUDIO"]) {
+        ScreenCommand::ClearAudio
+    } else if matches(&["/REDRAW"]) {
+        ScreenCommand::Redraw
+    } else if matches(&["/HELP"]) {
+        ScreenCommand::Help
+    } else {
+        return Submission::UnknownCommand;
+    };
+    Submission::Command(command)
+}
+
 impl ArrowParser {
     fn feed(&mut self, byte: u8) -> Option<Key> {
         match (self.state, byte) {
@@ -238,6 +283,24 @@ impl Drop for Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_commands_are_separate_from_transmission() {
+        for (input, command) in [
+            ("/clear", ScreenCommand::Clear),
+            (" /ClEaR   calls ", ScreenCommand::ClearCalls),
+            ("/CLEAR AUDIO", ScreenCommand::ClearAudio),
+            ("/REDRAW", ScreenCommand::Redraw),
+            ("/HELP", ScreenCommand::Help),
+        ] {
+            assert_eq!(parse_submission(input), Submission::Command(command));
+        }
+        assert_eq!(parse_submission("/CLEAr extra"), Submission::UnknownCommand);
+        assert_eq!(parse_submission("/CQ"), Submission::UnknownCommand);
+        assert_eq!(parse_submission("//HELP"), Submission::Transmit("/HELP"));
+        assert_eq!(parse_submission("  //CQ TEST  "), Submission::Transmit("/CQ TEST"));
+        assert_eq!(parse_submission("CQ /P"), Submission::Transmit("CQ /P"));
+    }
 
     #[test]
     fn parses_arrow_sequences_across_reads() {
