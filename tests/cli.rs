@@ -236,6 +236,7 @@ fn help_lists_every_supported_option() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     for option in [
+        "--config",
         "--device",
         "--output-device",
         "--stdin",
@@ -243,6 +244,7 @@ fn help_lists_every_supported_option() {
         "--frequency",
         "--threshold",
         "--wpm",
+        "--rigctld",
         "--status",
         "--callsigns",
         "--mycallsign",
@@ -255,6 +257,101 @@ fn help_lists_every_supported_option() {
     ] {
         assert!(help.contains(option), "missing {option}");
     }
+}
+
+struct TestConfig(std::path::PathBuf);
+
+impl TestConfig {
+    fn new(contents: &str) -> Self {
+        let path = debug_path().with_extension("toml");
+        std::fs::write(&path, contents).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TestConfig {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn toml_config_decodes_audio_and_uses_defaults() {
+    let config = TestConfig::new(
+        "stdin = true\nstatus = true\noutput-device = 'null'\nfrequency = 600\nwpm = 20\nmycallsign = 'iz1aaa'\n",
+    );
+    let output = run_with_input(&["--config", config.path()], &audio(8000, 20.0));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"SOS SOS");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Livello:"));
+}
+
+#[test]
+fn config_cannot_be_combined_with_any_argument() {
+    let config = TestConfig::new("stdin = true\n");
+    for args in [
+        vec!["--config", config.path(), "--status"],
+        vec!["--status", "--config", config.path()],
+        vec!["--config", config.path(), "--config", config.path()],
+        vec!["--help", "--config", config.path()],
+        vec!["--config", "--help"],
+        vec!["--config", config.path(), "extra"],
+    ] {
+        let output = run_with_input(&args, &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("--config cannot be combined with any other argument"));
+    }
+    let output = run_with_input(&["--config"], &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--config requires a file path"));
+}
+
+#[test]
+fn config_rejects_bad_files_and_invalid_values() {
+    let missing_path = debug_path().with_extension("toml");
+    let missing = run_with_input(&["--config", missing_path.to_str().unwrap()], &[]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read config file"));
+    for (contents, expected) in [
+        ("unknown-option = true\n", "unknown field"),
+        ("stdin = 'true'\n", "invalid type"),
+        ("rate = 7000\n", "--rate"),
+        ("frequency = 3000\n", "--frequency"),
+        ("mycallsign = 'NOTACALL'\n", "--mycallsign"),
+        ("ollama-debug = 'debug.log'\n", "--ollama-debug"),
+        ("rigctld = 'not-an-address'\n", "invalid"),
+        ("stdin = true\nstdin = false\n", "duplicate key"),
+    ] {
+        let config = TestConfig::new(contents);
+        let output = run_with_input(&["--config", config.path()], &[]);
+        assert!(!output.status.success(), "{contents}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{contents}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn toml_config_passes_ollama_settings_to_the_worker() {
+    let (port, server) = mock_ollama(
+        "200 OK",
+        r#"{"response":"CQ CQ","done":true,"done_reason":"stop"}"#,
+    );
+    let prompt = serde_json::to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/custom-prompt.md"
+    )).unwrap();
+    let config = TestConfig::new(&format!(
+        "stdin = true\nollama = true\nollama-model = 'qwen2.5:7b'\nollama-port = {port}\nollama-prompt = {prompt}\n"
+    ));
+    let output = run_with_input(&["--config", config.path()], &audio(8000, 20.0));
+    let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"CQ CQ");
+    assert_eq!(request["model"], "qwen2.5:7b");
+    assert_eq!(request["system"], "Prompt personalizzato per la prova.\n");
 }
 
 #[test]

@@ -8,6 +8,7 @@ mod tuning;
 
 use correction::{Corrector, Job, Phase, Reply, Status};
 use decoder::{Decoded, Decoder, Detector};
+use serde::Deserialize;
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Read, Write};
@@ -26,6 +27,7 @@ const HELP: &str = "\
 cwvista - decodifica Morse da audio continuo
 
 Uso: cwvista [opzioni]
+  --config FILE         usa un file TOML al posto di tutte le altre opzioni
   --device NOME         dispositivo ALSA per arecord (default: default)
   --output-device NOME  dispositivo ALSA per aplay (default: default)
   --stdin               legge PCM grezzo da stdin invece di arecord
@@ -55,6 +57,8 @@ Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; finestre sovrapposte
 di 25..40 caratteri, oppure blocchi brevi dopo 2 secondi di inattivita.
 ";
 
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct Config {
     device: String,
     output_device: String,
@@ -74,26 +78,56 @@ struct Config {
     rigctld: Option<SocketAddr>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device: "default".into(),
+            output_device: "default".into(),
+            stdin: false,
+            rate: 8000,
+            frequency: 600.0,
+            threshold: 0.01,
+            wpm: 20.0,
+            status: false,
+            callsigns: false,
+            mycallsign: None,
+            ollama: false,
+            ollama_model: "qwen2.5:0.5b".into(),
+            ollama_port: 11434,
+            ollama_prompt: PathBuf::from("ollama-prompt.md"),
+            ollama_debug: None,
+            rigctld: None,
+        }
+    }
+}
+
+fn normalize_mycallsign(callsign: &mut String) -> Result<(), String> {
+    if !callsign::plausible_base_callsign(callsign) {
+        return Err("--mycallsign: nominativo base non valido".into());
+    }
+    callsign.make_ascii_uppercase();
+    Ok(())
+}
+
 fn parse_args() -> Result<Option<Config>, String> {
-    let mut config = Config {
-        device: "default".into(),
-        output_device: "default".into(),
-        stdin: false,
-        rate: 8000,
-        frequency: 600.0,
-        threshold: 0.01,
-        wpm: 20.0,
-        status: false,
-        callsigns: false,
-        mycallsign: None,
-        ollama: false,
-        ollama_model: "qwen2.5:0.5b".into(),
-        ollama_port: 11434,
-        ollama_prompt: PathBuf::from("ollama-prompt.md"),
-        ollama_debug: None,
-        rigctld: None,
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let mut config = if arguments.iter().any(|arg| arg == "--config") {
+        if arguments.len() == 1 {
+            return Err("--config requires a file path".into());
+        }
+        if arguments.len() != 2 || arguments[0] != "--config" || arguments[1].starts_with('-') {
+            return Err("--config cannot be combined with any other argument".into());
+        }
+        let path = &arguments[1];
+        let content = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read config file '{path}': {error}"))?;
+        toml::from_str(&content)
+            .map_err(|error| format!("invalid config file '{path}': {error}"))?
+    } else {
+        Config::default()
     };
-    let mut args = env::args().skip(1);
+    let using_config = arguments.first().is_some_and(|arg| arg == "--config");
+    let mut args = if using_config { Vec::new() } else { arguments }.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
@@ -111,10 +145,9 @@ fn parse_args() -> Result<Option<Config>, String> {
                     "--device" => config.device = value,
                     "--output-device" => config.output_device = value,
                     "--mycallsign" => {
-                        if !callsign::plausible_base_callsign(&value) {
-                            return Err("--mycallsign: nominativo base non valido".into());
-                        }
-                        config.mycallsign = Some(value.to_ascii_uppercase());
+                        let mut callsign = value;
+                        normalize_mycallsign(&mut callsign)?;
+                        config.mycallsign = Some(callsign);
                     }
                     "--ollama-model" => config.ollama_model = value,
                     "--ollama-prompt" => config.ollama_prompt = value.into(),
@@ -178,6 +211,9 @@ fn parse_args() -> Result<Option<Config>, String> {
     }
     if config.output_device.is_empty() {
         return Err("--output-device non puo essere vuoto".into());
+    }
+    if let Some(callsign) = &mut config.mycallsign {
+        normalize_mycallsign(callsign)?;
     }
     if config.ollama_model.is_empty() || config.ollama_port == 0 {
         return Err("modello o porta Ollama non validi".into());
@@ -1398,7 +1434,7 @@ fn main() {
             print!("{HELP}");
             Ok(())
         }
-        Err(e) => Err(format!("{e}\nUsare --help per le opzioni.")),
+        Err(e) => Err(format!("{e}\nUse --help for options.")),
     };
     if let Err(error) = result {
         eprintln!("cwvista: {error}");
@@ -1410,6 +1446,43 @@ fn main() {
 mod tests {
     use super::*;
     use std::f64::consts::PI;
+
+    #[test]
+    fn toml_config_supports_all_runtime_options() {
+        let config: Config = toml::from_str(
+            r#"
+device = "hw:1,0"
+output-device = "hw:2,0"
+stdin = true
+rate = 48000
+frequency = 700
+threshold = 0.02
+wpm = 25
+status = true
+callsigns = true
+mycallsign = "IZ1ABC"
+ollama = true
+ollama-model = "qwen2.5:7b"
+ollama-port = 11435
+ollama-prompt = "prompt.md"
+ollama-debug = "debug.log"
+rigctld = "127.0.0.1:4532"
+"#,
+        ).unwrap();
+        assert_eq!(config.device, "hw:1,0");
+        assert_eq!(config.output_device, "hw:2,0");
+        assert!(config.stdin && config.status && config.callsigns && config.ollama);
+        assert_eq!(config.rate, 48000);
+        assert_eq!(config.frequency, 700.0);
+        assert_eq!(config.threshold, 0.02);
+        assert_eq!(config.wpm, 25.0);
+        assert_eq!(config.mycallsign.as_deref(), Some("IZ1ABC"));
+        assert_eq!(config.ollama_model, "qwen2.5:7b");
+        assert_eq!(config.ollama_port, 11435);
+        assert_eq!(config.ollama_prompt, PathBuf::from("prompt.md"));
+        assert_eq!(config.ollama_debug, Some(PathBuf::from("debug.log")));
+        assert_eq!(config.rigctld, Some("127.0.0.1:4532".parse().unwrap()));
+    }
 
     #[test]
     fn signal_sampler_averages_intervals_instead_of_holding_peaks() {

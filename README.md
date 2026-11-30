@@ -63,6 +63,7 @@ a file; status is then written separately to stderr. Ctrl-C stops capture.
 | Option | Usage | Default |
 | --- | --- | --- |
 | `-h`, `--help` | Show help and exit | |
+| `--config PATH` | Read options from a TOML file instead of other command-line arguments | unset |
 | `--device NAME` | ALSA device used by `arecord` | `default` |
 | `--output-device NAME` | ALSA device used by `aplay` for audio transmission | `default` |
 | `--stdin` | Read raw PCM from stdin instead of using `arecord` | off |
@@ -82,7 +83,51 @@ a file; status is then written separately to stderr. Ctrl-C stops capture.
 
 `--ollama-model`, `--ollama-port` and `--ollama-prompt` configure Ollama but do
 not enable it: `--ollama` is also required. A callsign set with `--mycallsign`
-must be specified on every launch.
+must be supplied on every launch, either on the command line or in the config
+file.
+
+## Configuration file
+
+Use `--config PATH` on its own: it cannot be combined with any other argument,
+including `--help` or another `--config`. In TOML, keys are the long option
+names without `--`; flags use `true` or `false`. Omitted keys use the same
+defaults as the command line. Unknown or duplicate keys, invalid types, and
+values outside the usual option ranges are rejected. The same dependencies
+apply, including `ollama-debug` requiring `ollama = true`.
+
+The following example creates a file containing every supported setting;
+optional settings without a default are commented out:
+
+```console
+cat > cwvista.toml <<'EOF'
+device = "default"
+output-device = "default"
+stdin = false
+rate = 8000
+frequency = 600
+threshold = 0.01
+wpm = 20
+status = true
+callsigns = false
+# mycallsign = "IZ1ABC"
+# rigctld = "127.0.0.1:4532"
+ollama = false
+ollama-model = "qwen2.5:0.5b"
+ollama-port = 11434
+ollama-prompt = "./ollama-prompt.md"
+# ollama-debug = "ollama-debug.log"
+EOF
+```
+
+Start with this file:
+
+```console
+./target/release/cwvista --config cwvista.toml
+```
+
+Paths in the file are resolved relative to the current working directory, not
+the config file's directory. Prefix a config filename beginning with `-` with
+`./`.
 
 ## Usage examples
 
