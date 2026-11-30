@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu
+      - name: Package release
+        run: |
+          mkdir -p dist/cwvista-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/cwvista ollama-prompt.md README.md LICENSE dist/cwvista-linux-x86_64/
+          tar -czf dist/cwvista-linux-x86_64.tar.gz -C dist cwvista-linux-x86_64
+          cd dist
+          sha256sum cwvista-linux-x86_64.tar.gz > cwvista-linux-x86_64.tar.gz.sha256
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --generate-notes \
+            dist/cwvista-linux-x86_64.tar.gz \
+            dist/cwvista-linux-x86_64.tar.gz.sha256

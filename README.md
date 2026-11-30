@@ -475,6 +475,24 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+## Developer notes
+
+Pushing a tag beginning with `v`, such as `v1.0.0`, triggers the GitHub Actions
+release workflow. It runs the tests, builds a Linux x86-64 binary on Ubuntu
+22.04, and creates a GitHub release with generated release notes, a tarball
+and its SHA-256 checksum. The archive includes the executable, Ollama prompt,
+README and license; the binary requires glibc 2.35 or later.
+
+For example, after committing the changes to release:
+
+```console
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Run the extracted executable from the archive directory to use its bundled
+`ollama-prompt.md` by default.
+
 ## License
 
 [MIT](LICENSE).
