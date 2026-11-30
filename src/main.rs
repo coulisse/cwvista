@@ -1681,11 +1681,18 @@ rigctld = "127.0.0.1:4532"
 
     #[test]
     fn noise_filter_decodes_cw_with_noise_and_offset() {
-        for (tone_frequency, noise_amplitude) in [(600.0, 8000), (520.0, 3000), (680.0, 3000)] {
+        for (tone_frequency, noise_amplitude, wpm) in [
+            (600.0, 8000, 20),
+            (520.0, 3000, 20),
+            (680.0, 3000, 20),
+            (520.0, 0, 60),
+            (600.0, 0, 60),
+            (680.0, 0, 60),
+        ] {
             let mut audio = Vec::new();
             let mut seed = 0x1234_5678u32;
             let mut segment = |tone: bool, units: usize| {
-                for _ in 0..480 * units {
+                for _ in 0..(9600 / wpm) * units {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let noise = (seed >> 16) as i32 * (noise_amplitude * 2) / 65_535 - noise_amplitude;
                     let signal = if tone {
@@ -1708,7 +1715,7 @@ rigctld = "127.0.0.1:4532"
                 segment(false, 3);
             }
             segment(false, 20);
-            let config = config(20.0);
+            let config = config(wpm as f64);
             let frequency = AtomicU64::new(config.frequency.to_bits());
             let (decoded_tx, decoded_rx) = mpsc::sync_channel(128);
             let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
@@ -1732,7 +1739,7 @@ rigctld = "127.0.0.1:4532"
                     })
                     .collect::<String>(),
                 "SOS",
-                "tone {tone_frequency} Hz, noise amplitude {noise_amplitude}"
+                "tone {tone_frequency} Hz, noise amplitude {noise_amplitude}, {wpm} WPM"
             );
         }
     }

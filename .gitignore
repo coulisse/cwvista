@@ -1,3 +1,4 @@
 /target/
 /ollama-debug.log
+/cwvista.toml
 *.log

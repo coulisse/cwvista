@@ -1,3 +1,7 @@
+![](media/logo.png)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![rust](https://img.shields.io/badge/language-Rust-orange)
+
 # cwvista
 
 **cwvista** is a **Linux** terminal application written in **Rust** (2021
@@ -265,12 +269,12 @@ redirected output.
 
 Press `Ctrl+N` to toggle the noise-reduction filter; `NR: ON/OFF` in the
 status line shows the selection. It is off at startup. The filter reduces
-false detections from broadband noise by comparing tone energy with total
-energy over an 8 ms window before deciding whether to decode a tone, making it
-less likely to reject slightly off-frequency signals. The bar measures the
-level before this check, so it does not change when NR is enabled. The filter
-does not modify the audio and may reject very weak CW signals; it does not
-remove interference on the same frequency.
+false detections from noise by comparing energy near the selected tone with
+total energy over a 28 ms window before deciding whether to decode a tone.
+It checks nearby frequencies as well, to tolerate small tuning offsets. The
+bar measures the level before this check, so it does not change when NR is
+enabled. The filter does not modify the audio, may still decode noise or reject
+weak CW signals, and does not remove interference on the same frequency.
 
 ## Morse transmission
 
@@ -538,6 +542,3 @@ git push origin v1.0.0
 Run the extracted executable from the archive directory to use its bundled
 `ollama-prompt.md` by default.
 
-## License
-
-[MIT](LICENSE).

@@ -9,6 +9,7 @@ pub struct Decoded {
 
 pub struct Detector {
     coeff: f64,
+    noise_coeffs: [f64; 5],
     sample_rate: u32,
     window: Vec<f64>,
     window_sum: f64,
@@ -27,18 +28,19 @@ impl Detector {
         let window: Vec<_> = (0..window_size)
             .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (window_size - 1) as f64).cos())
             .collect();
-        let noise_window_size = (sample_rate as usize * 8) / 1000;
+        let noise_window_size = (sample_rate as usize * 28) / 1000;
         let noise_window: Vec<_> = (0..noise_window_size)
             .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (noise_window_size - 1) as f64).cos())
             .collect();
         Self {
             coeff: 2.0 * (2.0 * PI * frequency / sample_rate as f64).cos(),
+            noise_coeffs: Self::noise_coeffs(sample_rate, frequency),
             sample_rate,
             window_sum: window.iter().sum(),
             window,
             noise_window_sum: noise_window.iter().sum(),
             noise_window,
-            history: VecDeque::from(vec![0.0; window_size]),
+            history: VecDeque::from(vec![0.0; window_size.max(noise_window_size)]),
             average: floor / 0.6,
             floor,
             noise_filter: false,
@@ -48,6 +50,7 @@ impl Detector {
 
     pub fn set_frequency(&mut self, frequency: f64) {
         self.coeff = 2.0 * (2.0 * PI * frequency / self.sample_rate as f64).cos();
+        self.noise_coeffs = Self::noise_coeffs(self.sample_rate, frequency);
         self.average = self.floor / 0.6;
         self.tone = false;
     }
@@ -61,7 +64,7 @@ impl Detector {
             self.history.pop_front();
             self.history.push_back(f64::from(*sample) / 32768.0);
         }
-        let (magnitude, rms) = self.measure(&self.window, self.window_sum);
+        let (magnitude, rms) = self.measure(&self.window, self.window_sum, self.coeff);
         let target = magnitude.max(self.floor / 0.6);
         self.average += (target - self.average) / if target < self.average { 30.0 } else { 6.0 };
         let noise = (rms * rms - magnitude * magnitude / 2.0).max(0.0).sqrt();
@@ -71,8 +74,15 @@ impl Detector {
             self.floor.max(self.average * 0.6).max(noise * 0.55)
         };
         let noise_filter_passes = if self.noise_filter {
-            let (level, rms) = self.measure(&self.noise_window, self.noise_window_sum);
-            level > 0.7 * rms
+            let mut level: f64 = 0.0;
+            let mut rms = 0.0;
+            for coeff in self.noise_coeffs {
+                let (measured, measured_rms) =
+                    self.measure(&self.noise_window, self.noise_window_sum, coeff);
+                level = level.max(measured);
+                rms = measured_rms;
+            }
+            level > 1.12 * rms
         } else {
             true
         };
@@ -80,7 +90,14 @@ impl Detector {
         (magnitude, self.tone)
     }
 
-    fn measure(&self, window: &[f64], window_sum: f64) -> (f64, f64) {
+    fn noise_coeffs(sample_rate: u32, frequency: f64) -> [f64; 5] {
+        std::array::from_fn(|i| {
+            let frequency = frequency + (i as f64 - 2.0) * 40.0;
+            2.0 * (2.0 * PI * frequency / sample_rate as f64).cos()
+        })
+    }
+
+    fn measure(&self, window: &[f64], window_sum: f64, coeff: f64) -> (f64, f64) {
         let mut q1 = 0.0;
         let mut q2 = 0.0;
         let mut weighted_sum = 0.0;
@@ -89,14 +106,14 @@ impl Detector {
             .skip(self.history.len() - window.len())
             .zip(window)
         {
-            let q0 = self.coeff * q1 - q2 + value * window;
+            let q0 = coeff * q1 - q2 + value * window;
             q2 = q1;
             q1 = q0;
             weighted_sum += value * window;
             weighted_power += value * value * window;
         }
         let magnitude =
-            2.0 * (q1 * q1 + q2 * q2 - self.coeff * q1 * q2).max(0.0).sqrt() / window_sum;
+            2.0 * (q1 * q1 + q2 * q2 - coeff * q1 * q2).max(0.0).sqrt() / window_sum;
         let mean = weighted_sum / window_sum;
         let rms = (weighted_power / window_sum - mean * mean).max(0.0).sqrt();
         (magnitude, rms)
@@ -336,16 +353,19 @@ mod tests {
 
     #[test]
     fn detector_switches_frequency_during_streaming() {
-        let mut detector = Detector::new(8000, 600.0, 0.01);
         let tone = |block: usize| -> [i16; 64] {
             std::array::from_fn(|i| {
                 (10000.0 * (2.0 * PI * 1200.0 * (block * 64 + i) as f64 / 8000.0).sin()) as i16
             })
         };
-        assert!(!detector.process(&tone(0)).1);
-        assert!(!detector.process(&tone(1)).1);
-        detector.set_frequency(1200.0);
-        assert!(detector.process(&tone(2)).1);
+        for enabled in [false, true] {
+            let mut detector = Detector::new(8000, 600.0, 0.01);
+            detector.set_noise_filter(enabled);
+            assert!(!detector.process(&tone(0)).1);
+            assert!(!detector.process(&tone(1)).1);
+            detector.set_frequency(1200.0);
+            assert!(detector.process(&tone(2)).1);
+        }
     }
 
     #[test]
@@ -380,6 +400,54 @@ mod tests {
         assert!(raw_hits < 20, "too many noise detections: {raw_hits}");
         assert!(filtered_hits <= raw_hits, "{filtered_hits} vs {raw_hits}");
         assert!(signal_hits > 95, "only {signal_hits} tone blocks detected");
+    }
+
+    #[test]
+    fn noise_filter_reduces_decoding_of_band_limited_noise() {
+        let taps: Vec<f64> = (0..129)
+            .map(|i| {
+                let offset = i as f64 - 64.0;
+                let band = if offset == 0.0 {
+                    2.0 * (800.0 - 400.0) / 8000.0
+                } else {
+                    ((2.0 * PI * 800.0 * offset / 8000.0).sin()
+                        - (2.0 * PI * 400.0 * offset / 8000.0).sin())
+                        / (PI * offset)
+                };
+                band * (0.5 - 0.5 * (2.0 * PI * i as f64 / 128.0).cos())
+            })
+            .collect();
+        let mut seed = 0x1234_5678u32;
+        let mut input = VecDeque::from(vec![0.0; taps.len()]);
+        let mut noise = Vec::new();
+        for _ in 0..8000 * 15 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            input.pop_front();
+            input.push_back(f64::from((seed >> 16) as i32 - 32768) / 1.5);
+            let sample: f64 = input.iter().zip(&taps).map(|(x, tap)| x * tap).sum();
+            noise.push(sample as i16);
+        }
+
+        let decoded_count = |enabled| {
+            let mut detector = Detector::new(8000, 600.0, 0.01);
+            detector.set_noise_filter(enabled);
+            let mut decoder = Decoder::new(20.0);
+            noise
+                .chunks_exact(32)
+                .enumerate()
+                .map(|(i, block)| {
+                    let (_, tone) = detector.process(block);
+                    decoder.update(tone, ((i + 1) * 32) as f64 / 8000.0).len()
+                })
+                .sum::<usize>()
+        };
+        let unfiltered = decoded_count(false);
+        let filtered = decoded_count(true);
+        assert!(unfiltered > 10, "noise did not trigger the decoder: {unfiltered}");
+        assert!(
+            filtered * 2 < unfiltered,
+            "NR decoded {filtered} characters versus {unfiltered} without NR"
+        );
     }
 
     #[test]
