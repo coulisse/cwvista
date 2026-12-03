@@ -10,7 +10,7 @@ mod transmit;
 mod tuning;
 
 use output::{
-    check_ollama, correcting_output, transmit_event, write_character, OutputEvent,
+    check_ollama, correcting_output, lock_display, transmit_event, write_character, OutputEvent,
 };
 use config::{parse_args, Config, HELP};
 use correction::Corrector;
@@ -576,9 +576,7 @@ fn run(config: Config) -> io::Result<()> {
     };
     if keyboard.is_some() {
         if let Some(display) = &display {
-            display
-                .lock()
-                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            lock_display(display)?
                 .enable_input();
         }
     }
@@ -634,9 +632,7 @@ fn run(config: Config) -> io::Result<()> {
                     }
                     OutputEvent::Pause => {
                         if let Some(display) = &output_display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .receive_pause()
                         } else {
                             Ok(())
@@ -659,9 +655,7 @@ fn run(config: Config) -> io::Result<()> {
         }
         result?;
         if let Some(display) = finish_display {
-            display
-                .lock()
-                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            lock_display(&display)?
                 .finish_callsign()?;
         }
         Ok(())
@@ -683,9 +677,7 @@ fn run(config: Config) -> io::Result<()> {
                 && last_update.elapsed() >= Duration::from_millis(interval)
             {
                 if let Some(display) = &display {
-                    display
-                        .lock()
-                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                    lock_display(display)?
                         .level(level, window_peak, tone_in_window, &signal.samples)?;
                     signal.samples.clear();
                 } else {

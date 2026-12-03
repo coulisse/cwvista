@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Jobs waiting for Ollama beyond which new text skips correction.
@@ -26,15 +26,20 @@ pub enum OutputEvent {
 
 pub type DisplayHandle = Arc<Mutex<terminal::Display>>;
 
+/// Lock the shared screen; a poisoned lock means another thread panicked.
+pub fn lock_display(display: &DisplayHandle) -> io::Result<MutexGuard<'_, terminal::Display>> {
+    display
+        .lock()
+        .map_err(|_| io::Error::other("blocco output danneggiato"))
+}
+
 pub fn write_character(
     item: Decoded,
     display: &Option<DisplayHandle>,
     wpm: &AtomicU32,
 ) -> io::Result<()> {
     if let Some(display) = display {
-        display
-            .lock()
-            .map_err(|_| io::Error::other("blocco output danneggiato"))?
+        lock_display(display)?
             .character(item.character, item.wpm)?;
     } else {
         let stdout = io::stdout();
@@ -48,9 +53,7 @@ pub fn write_character(
 
 pub fn apply_reply(reply: Reply, display: &Option<DisplayHandle>) -> io::Result<()> {
     if let Some(display) = display {
-        let mut display = display
-            .lock()
-            .map_err(|_| io::Error::other("blocco output danneggiato"))?;
+        let mut display = lock_display(display)?;
         if reply.warning.is_some() {
             display.uncorrected(reply.start, reply.end)
         } else {
@@ -68,9 +71,7 @@ pub fn transmit_event(event: OutputEvent, display: &Option<DisplayHandle>) -> io
     let display = display
         .as_ref()
         .ok_or_else(|| io::Error::other("terminale TX non disponibile"))?;
-    let mut display = display
-        .lock()
-        .map_err(|_| io::Error::other("blocco output danneggiato"))?;
+    let mut display = lock_display(display)?;
     match event {
         OutputEvent::TransmitStart(message) => display.transmit_start(&message),
         OutputEvent::Transmitted(character) => display.transmitted(character),
@@ -123,9 +124,7 @@ pub fn submit(
         .map_err(|_| io::Error::other("thread Ollama terminato"))?;
     if is_request {
         if let Some(display) = display {
-            display
-                .lock()
-                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            lock_display(display)?
                 .pending(*start, window_end)?;
         }
     }
@@ -183,9 +182,7 @@ pub fn report_ollama_status(
     error_detail: Option<&str>,
 ) -> io::Result<()> {
     if let Some(display) = display {
-        display
-            .lock()
-            .map_err(|_| io::Error::other("blocco output danneggiato"))?
+        lock_display(display)?
             .ollama_status(status)
     } else if status.phase == Phase::Incomplete {
         writeln!(
@@ -343,9 +340,7 @@ pub fn correcting_output(
                     &display,
                 )?);
                 if let Some(display) = &display {
-                    display
-                        .lock()
-                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                    lock_display(display)?
                         .receive_pause()?;
                 }
             }

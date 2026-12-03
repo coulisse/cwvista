@@ -1,6 +1,6 @@
 //! Keyboard thread: tuning keys, TX input line, macros and Esc.
 
-use crate::output::DisplayHandle;
+use crate::output::{lock_display, DisplayHandle};
 use crate::{transmit, tuning};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,9 +42,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
         let mut cursor = 0usize;
         let mut history = tuning::TransmissionHistory::default();
         if let Some(display) = &display {
-            display
-                .lock()
-                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+            lock_display(display)?
                 .input(&input, cursor, None)?;
         }
         while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
@@ -71,9 +69,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                         let enabled = !noise_filter.load(Ordering::Relaxed);
                         noise_filter.store(enabled, Ordering::Relaxed);
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .noise_filter(enabled)?;
                         } else {
                             writeln!(
@@ -94,9 +90,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             cursor = input.len();
                         }
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(&input, cursor, None)?;
                         }
                     }
@@ -107,9 +101,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             _ => unreachable!(),
                         };
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(&input, cursor, None)?;
                         }
                     }
@@ -122,9 +114,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             Some("Massimo 512 caratteri".into())
                         };
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(&input, cursor, error)?;
                         }
                     }
@@ -147,17 +137,13 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             }
                         };
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(&input, cursor, error)?;
                         }
                     }
                     tuning::Key::InvalidInput => {
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(
                                     &input,
                                     cursor,
@@ -171,9 +157,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             input.remove(cursor);
                         }
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(&input, cursor, None)?;
                         }
                     }
@@ -183,9 +167,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             input.clear();
                             cursor = 0;
                             if let Some(display) = &display {
-                                let mut display = display
-                                    .lock()
-                                    .map_err(|_| io::Error::other("blocco output danneggiato"))?;
+                                let mut display = lock_display(display)?;
                                 display.screen_command(command);
                                 display.input(&input, cursor, None)?;
                             }
@@ -195,9 +177,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             tuning::Submission::Transmit(text) => text,
                             tuning::Submission::UnknownCommand => {
                                 if let Some(display) = &display {
-                                    display
-                                        .lock()
-                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                    lock_display(display)?
                                         .input(&input, cursor, Some("Comando sconosciuto: /HELP".into()))?;
                                 }
                                 continue;
@@ -236,9 +216,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             }
                         };
                         if let Some(display) = &display {
-                            display
-                                .lock()
-                                .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                            lock_display(display)?
                                 .input(&input, cursor, error)?;
                         }
                     }
