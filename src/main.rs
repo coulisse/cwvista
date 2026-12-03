@@ -309,6 +309,8 @@ impl SignalSampler {
 struct Transmission {
     requests: Receiver<String>,
     busy: Arc<AtomicBool>,
+    /// Set by the Esc key to interrupt the running transmission.
+    abort: Arc<AtomicBool>,
     wpm: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
 }
@@ -392,7 +394,8 @@ fn decode_audio(
                         .map_err(|_| io::Error::other("thread output terminato"))?;
                 }
                 let events = decoded.clone();
-                let stop = Arc::clone(&tx.stop);
+                let global_stop = Arc::clone(&tx.stop);
+                let abort = Arc::clone(&tx.abort);
                 let wpm = Arc::clone(&tx.wpm);
                 let freq = f64::from_bits(frequency.load(Ordering::Relaxed));
                 let rate = config.rate;
@@ -404,7 +407,10 @@ fn decode_audio(
                         .send(OutputEvent::Boundary(ack_tx))
                         .map_err(|_| io::Error::other("thread output terminato"))?;
                     loop {
-                        if stop.load(Ordering::Relaxed) {
+                        if global_stop.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed) {
+                            events
+                                .send(OutputEvent::TransmitEnd)
+                                .map_err(|_| io::Error::other("thread output terminato"))?;
                             return Ok(());
                         }
                         match ack_rx.recv_timeout(Duration::from_millis(100)) {
@@ -423,13 +429,41 @@ fn decode_audio(
                             .send(OutputEvent::Transmitted(c))
                             .map_err(|_| io::Error::other("thread output terminato"))
                     };
-                    if let Some(rig) = rig {
-                        rig.transmit(&text, &stop, &mut on_character)?;
+                    // The transmitters watch one flag: raised by Esc or by shutdown.
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let finished = Arc::new(AtomicBool::new(false));
+                    let watcher = {
+                        let (stop, finished) = (Arc::clone(&stop), Arc::clone(&finished));
+                        let (global_stop, abort) = (Arc::clone(&global_stop), Arc::clone(&abort));
+                        thread::spawn(move || {
+                            while !finished.load(Ordering::Relaxed) {
+                                if global_stop.load(Ordering::Relaxed)
+                                    || abort.load(Ordering::Relaxed)
+                                {
+                                    stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        })
+                    };
+                    let result = if let Some(rig) = rig {
+                        rig.transmit(&text, &stop, &mut on_character)
                     } else {
                         transmit::transmit(
                             &text, freq, wpm.load(Ordering::Relaxed), rate, &device, &stop,
                             on_character,
-                        )?;
+                        )
+                    };
+                    finished.store(true, Ordering::Relaxed);
+                    let _ = watcher.join();
+                    match result {
+                        // Interrupted by Esc: end cleanly, the program keeps running.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::Interrupted
+                                && abort.load(Ordering::Relaxed)
+                                && !global_stop.load(Ordering::Relaxed) => {}
+                        other => other?,
                     }
                     events
                         .send(OutputEvent::TransmitEnd)
@@ -1176,6 +1210,7 @@ fn run(config: Config) -> io::Result<()> {
     });
     let (transmit_tx, transmit_rx) = mpsc::sync_channel::<String>(1);
     let transmit_busy = Arc::new(AtomicBool::new(false));
+    let transmit_abort = Arc::new(AtomicBool::new(false));
     let mut signal_guard = None;
     let keyboard = if interactive {
         let guard = tuning::SignalGuard::register(Arc::clone(&stop))?;
@@ -1219,6 +1254,7 @@ fn run(config: Config) -> io::Result<()> {
         let stop = Arc::clone(&stop);
         let display = display.clone();
         let busy = Arc::clone(&transmit_busy);
+        let abort = Arc::clone(&transmit_abort);
         let transmit_tx = transmit_tx.clone();
         let max_frequency = config.rate as f64 / 4.0;
         let macros = config.macro_texts.clone();
@@ -1314,6 +1350,12 @@ fn run(config: Config) -> io::Result<()> {
                                         .input(&input, cursor, error)?;
                                 }
                             }
+                            tuning::Key::Escape => {
+                                // Stop a transmission in progress; otherwise Esc does nothing.
+                                if busy.load(Ordering::SeqCst) {
+                                    abort.store(true, Ordering::SeqCst);
+                                }
+                            }
                             tuning::Key::Macro(number) => {
                                 let error = match &macros[usize::from(number) - 1] {
                                     None => Some(format!("Macro F{number} non definita")),
@@ -1398,6 +1440,7 @@ fn run(config: Config) -> io::Result<()> {
                                         {
                                             Some("Trasmissione gia in corso".into())
                                         } else {
+                                            abort.store(false, Ordering::SeqCst);
                                             if transmit_tx.send(text.clone()).is_err() {
                                                 return Err(io::Error::other(
                                                     "thread decoder terminato",
@@ -1527,6 +1570,7 @@ fn run(config: Config) -> io::Result<()> {
     let transmission = keyboard_thread.as_ref().map(|_| Transmission {
         requests: transmit_rx,
         busy: transmit_busy,
+        abort: Arc::clone(&transmit_abort),
         wpm: Arc::clone(&wpm),
         stop: Arc::clone(&stop),
     });

@@ -741,7 +741,7 @@ impl Display {
             status.write(
                 if self.noise_filter { "ON" } else { "OFF" },
                 if self.noise_filter {
-                    "\x1b[1;32m"
+                    "\x1b[1;92m"
                 } else {
                     "\x1b[0m"
                 },
@@ -862,6 +862,7 @@ impl Display {
                 "/HELP        Show this help",
                 "//text       Transmit /text",
                 "F1..F12      Insert a macro (see [macros] in the config)",
+                "Esc          Stop the transmission in progress",
             ].iter().take(height).enumerate() {
                 write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2 + index)?;
                 StatusLine::new(output, width).write(text, "\x1b[0;36m")?;
@@ -2144,7 +2145,7 @@ mod tests {
         let mut bytes = Vec::new();
         display.render(&mut bytes, 80, 3).unwrap();
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("NR \x1b[0m\x1b[1;32mON\x1b[0m"));
+        assert!(text.contains("NR \x1b[0m\x1b[1;92mON\x1b[0m"));
         let mut bytes = Vec::new();
         display.render(&mut bytes, 27, 3).unwrap();
         let text = String::from_utf8(bytes).unwrap();

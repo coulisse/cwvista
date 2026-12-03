@@ -220,6 +220,10 @@ bold, deeper pink; it moves along the text as the transmission proceeds.
 Transmission starts immediately, even if the AI is still working on received
 text; the corrections are applied to the screen later.
 
+**Esc** stops the transmission in progress (with a radio it also sends
+`stop_morse`, so the keyer is emptied). cwvista keeps running and goes back to
+receiving. Without a transmission, Esc does nothing.
+
 **While transmitting**, reception is paused, so anything received in the
 meantime is lost. Transmit is unavailable with `--stdin` or redirected output.
 

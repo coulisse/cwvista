@@ -44,6 +44,8 @@ pub enum Key {
     PreviousTransmission,
     NextTransmission,
     ToggleNoise,
+    /// A lone Esc key press (not part of an escape sequence).
+    Escape,
     /// Function key F1..F12, as 1..=12.
     Macro(u8),
     Character(char),
@@ -270,6 +272,11 @@ impl Keyboard {
             return Err(io::Error::other("terminale della tastiera non disponibile"));
         }
         if ready == 0 || descriptor.revents & libc::POLLIN == 0 {
+            // Nothing followed the ESC byte for a whole poll interval: a lone Esc key.
+            if ready == 0 && self.parser.state == 1 {
+                self.parser.state = 0;
+                return Ok(vec![Key::Escape]);
+            }
             return Ok(Vec::new());
         }
         let mut bytes = [0; 64];
@@ -308,6 +315,16 @@ impl Drop for Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lone_escape_leaves_parser_waiting_and_sequences_do_not() {
+        let mut parser = ArrowParser::default();
+        assert_eq!(parser.feed(0x1b), None);
+        assert_eq!(parser.state, 1);
+        assert_eq!(parser.feed(b'['), None);
+        assert_eq!(parser.feed(b'A'), Some(Key::PreviousTransmission));
+        assert_eq!(parser.state, 0);
+    }
 
     #[test]
     fn function_keys_map_to_macros() {
