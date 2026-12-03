@@ -182,12 +182,14 @@ impl Drop for Player {
     }
 }
 
+/// The error reported when a transmission is stopped on request.
+pub fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "trasmissione interrotta")
+}
+
 fn stopped(stop: &AtomicBool) -> io::Result<()> {
     if stop.load(Ordering::Relaxed) {
-        Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "trasmissione interrotta",
-        ))
+        Err(interrupted())
     } else {
         Ok(())
     }

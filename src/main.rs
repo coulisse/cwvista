@@ -12,7 +12,7 @@ mod tuning;
 
 use shutdown::Shutdown;
 use output::{
-    check_ollama, correcting_output, lock_display, transmit_event, write_character, OutputEvent,
+    check_ollama, correcting_output, emit, lock_display, transmit_event, write_character, OutputEvent,
 };
 use config::{parse_args, Config, HELP};
 use correction::Corrector;
@@ -140,9 +140,7 @@ fn decode_audio(
             }
             if let Ok(text) = tx.requests.try_recv() {
                 for item in decoder.finish(samples_read as f64 / config.rate as f64) {
-                    decoded
-                        .send(OutputEvent::Received(item))
-                        .map_err(|_| io::Error::other("thread output terminato"))?;
+                    emit(&decoded, OutputEvent::Received(item))?;
                 }
                 let events = decoded.clone();
                 let global_stop = tx.stop.clone();
@@ -154,14 +152,10 @@ fn decode_audio(
                 let rig = config.rigctld.map(rig::Rig::new);
                 transmitter = Some(thread::spawn(move || {
                     let (ack_tx, ack_rx) = mpsc::channel();
-                    events
-                        .send(OutputEvent::Boundary(ack_tx))
-                        .map_err(|_| io::Error::other("thread output terminato"))?;
+                    emit(&events, OutputEvent::Boundary(ack_tx))?;
                     loop {
                         if global_stop.is_requested() || abort.is_requested() {
-                            events
-                                .send(OutputEvent::TransmitEnd)
-                                .map_err(|_| io::Error::other("thread output terminato"))?;
+                            emit(&events, OutputEvent::TransmitEnd)?;
                             return Ok(());
                         }
                         match ack_rx.recv_timeout(Duration::from_millis(100)) {
@@ -172,13 +166,9 @@ fn decode_audio(
                             }
                         }
                     }
-                    events
-                        .send(OutputEvent::TransmitStart(text.clone()))
-                        .map_err(|_| io::Error::other("thread output terminato"))?;
+                    emit(&events, OutputEvent::TransmitStart(text.clone()))?;
                     let mut on_character = |c| {
-                        events
-                            .send(OutputEvent::Transmitted(c))
-                            .map_err(|_| io::Error::other("thread output terminato"))
+                        emit(&events, OutputEvent::Transmitted(c))
                     };
                     // The transmitters watch one flag: raised by Esc or by shutdown.
                     let stop = Shutdown::default();
@@ -216,9 +206,7 @@ fn decode_audio(
                                 && !global_stop.is_requested() => {}
                         other => other?,
                     }
-                    events
-                        .send(OutputEvent::TransmitEnd)
-                        .map_err(|_| io::Error::other("thread output terminato"))
+                    emit(&events, OutputEvent::TransmitEnd)
                 }));
                 continue;
             }
@@ -252,13 +240,9 @@ fn decode_audio(
             } else {
                 word.push(item.character);
             }
-            decoded
-                .send(OutputEvent::Received(item))
-                .map_err(|_| io::Error::other("thread output terminato"))?;
+            emit(&decoded, OutputEvent::Received(item))?;
             if end_of_over {
-                decoded
-                    .send(OutputEvent::Pause)
-                    .map_err(|_| io::Error::other("thread output terminato"))?;
+                emit(&decoded, OutputEvent::Pause)?;
                 received_since_pause = false;
             }
         }
@@ -266,9 +250,7 @@ fn decode_audio(
             && received_since_pause
             && samples_read.saturating_sub(last_tone_sample) >= u64::from(config.rate) * 2
         {
-            decoded
-                .send(OutputEvent::Pause)
-                .map_err(|_| io::Error::other("thread output terminato"))?;
+            emit(&decoded, OutputEvent::Pause)?;
             received_since_pause = false;
         }
         if count < bytes.len() {
@@ -293,9 +275,7 @@ fn decode_audio(
         return Ok(());
     }
     for item in decoder.finish(samples_read as f64 / config.rate as f64) {
-        decoded
-            .send(OutputEvent::Received(item))
-            .map_err(|_| io::Error::other("thread output terminato"))?;
+        emit(&decoded, OutputEvent::Received(item))?;
     }
     Ok(())
 }

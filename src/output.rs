@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use crate::shutdown::Shutdown;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,13 @@ pub enum OutputEvent {
 }
 
 pub type DisplayHandle = Arc<Mutex<terminal::Display>>;
+
+/// Queue an event for the output thread; fails if that thread is gone.
+pub fn emit(events: &SyncSender<OutputEvent>, event: OutputEvent) -> io::Result<()> {
+    events
+        .send(event)
+        .map_err(|_| io::Error::other("thread output terminato"))
+}
 
 /// Lock the shared screen; a poisoned lock means another thread panicked.
 pub fn lock_display(display: &DisplayHandle) -> io::Result<MutexGuard<'_, terminal::Display>> {
@@ -78,6 +85,36 @@ pub fn transmit_event(event: OutputEvent, display: &Option<DisplayHandle>) -> io
         OutputEvent::Transmitted(character) => display.transmitted(character),
         OutputEvent::TransmitEnd => display.transmit_end(),
         _ => unreachable!(),
+    }
+}
+
+/// Text received but not yet sent to the model, with the overlap already used.
+#[derive(Default)]
+pub struct Windows {
+    buffer: String,
+    start: u64,
+    previous: String,
+}
+
+impl Windows {
+    /// Send one full window if enough text is waiting.
+    fn next_window(
+        &mut self,
+        jobs: &mpsc::Sender<Job>,
+        bypass: bool,
+        display: &Option<DisplayHandle>,
+    ) -> io::Result<bool> {
+        submit(jobs, &mut self.buffer, &mut self.start, &mut self.previous, false, bypass, display)
+    }
+
+    /// Send whatever is waiting, even a short block.
+    fn flush(
+        &mut self,
+        jobs: &mpsc::Sender<Job>,
+        bypass: bool,
+        display: &Option<DisplayHandle>,
+    ) -> io::Result<bool> {
+        submit(jobs, &mut self.buffer, &mut self.start, &mut self.previous, true, bypass, display)
     }
 }
 
@@ -272,9 +309,7 @@ pub fn correcting_output(
             }
         }
     });
-    let mut buffer = String::new();
-    let mut start = 0;
-    let mut previous = String::new();
+    let mut windows = Windows::default();
     let mut pending = 0usize;
     let mut last_character = Instant::now();
     loop {
@@ -300,46 +335,22 @@ pub fn correcting_output(
                 } else {
                     wpm.store(item.wpm, Ordering::Relaxed);
                 }
-                buffer.push(item.character);
+                windows.buffer.push(item.character);
                 last_character = Instant::now();
-                while submit(
-                    &jobs,
-                    &mut buffer,
-                    &mut start,
-                    &mut previous,
-                    false,
-                    pending >= MAX_PENDING_JOBS,
-                    &display,
-                )? {
+                while windows.next_window(&jobs, pending >= MAX_PENDING_JOBS, &display)? {
                     pending += 1;
                 }
             }
             Ok(OutputEvent::Boundary(ack)) => {
                 // Transmission must not wait for the model: replies are applied
                 // later by source position, so the screen order stays correct.
-                pending += usize::from(submit(
-                    &jobs,
-                    &mut buffer,
-                    &mut start,
-                    &mut previous,
-                    true,
-                    pending >= MAX_PENDING_JOBS,
-                    &display,
-                )?);
-                previous.clear();
+                pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
+                windows.previous.clear();
                 ack.send(())
                     .map_err(|_| io::Error::other("thread trasmissione terminato"))?;
             }
             Ok(OutputEvent::Pause) => {
-                pending += usize::from(submit(
-                    &jobs,
-                    &mut buffer,
-                    &mut start,
-                    &mut previous,
-                    true,
-                    pending >= MAX_PENDING_JOBS,
-                    &display,
-                )?);
+                pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 if let Some(display) = &display {
                     lock_display(display)?
                         .receive_pause()?;
@@ -348,27 +359,11 @@ pub fn correcting_output(
             Ok(event) => transmit_event(event, &display)?,
             Err(RecvTimeoutError::Timeout) => {
                 if last_character.elapsed() >= Duration::from_secs(2) {
-                    pending += usize::from(submit(
-                        &jobs,
-                        &mut buffer,
-                        &mut start,
-                        &mut previous,
-                        true,
-                        pending >= MAX_PENDING_JOBS,
-                        &display,
-                    )?);
+                    pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                pending += usize::from(submit(
-                    &jobs,
-                    &mut buffer,
-                    &mut start,
-                    &mut previous,
-                    true,
-                    pending >= MAX_PENDING_JOBS,
-                    &display,
-                )?);
+                pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 break;
             }
         }

@@ -38,14 +38,18 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
         max_frequency,
         macros,
     } = context;
+    // Redraw the input line, if there is a screen.
+    let show = |input: &str, cursor: usize, error: Option<String>| -> io::Result<()> {
+        if let Some(display) = &display {
+            lock_display(display)?.input(input, cursor, error)?;
+        }
+        Ok(())
+    };
     let result = (|| {
         let mut input = String::new();
         let mut cursor = 0usize;
         let mut history = tuning::TransmissionHistory::default();
-        if let Some(display) = &display {
-            lock_display(display)?
-                .input(&input, cursor, None)?;
-        }
+        show(&input, cursor, None)?;
         while !done.is_requested() && !stop.is_requested() {
             for key in keyboard.read_keys()? {
                 match key {
@@ -90,10 +94,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                         if input != previous_input {
                             cursor = input.len();
                         }
-                        if let Some(display) = &display {
-                            lock_display(display)?
-                                .input(&input, cursor, None)?;
-                        }
+                        show(&input, cursor, None)?;
                     }
                     tuning::Key::CursorLeft | tuning::Key::CursorRight => {
                         cursor = match key {
@@ -101,10 +102,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             tuning::Key::CursorRight => (cursor + 1).min(input.len()),
                             _ => unreachable!(),
                         };
-                        if let Some(display) = &display {
-                            lock_display(display)?
-                                .input(&input, cursor, None)?;
-                        }
+                        show(&input, cursor, None)?;
                     }
                     tuning::Key::Character(character) => {
                         let error = if input.len() < 512 {
@@ -114,10 +112,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                         } else {
                             Some("Massimo 512 caratteri".into())
                         };
-                        if let Some(display) = &display {
-                            lock_display(display)?
-                                .input(&input, cursor, error)?;
-                        }
+                        show(&input, cursor, error)?;
                     }
                     tuning::Key::Escape => {
                         // Stop a transmission in progress; otherwise Esc does nothing.
@@ -137,10 +132,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                                 None
                             }
                         };
-                        if let Some(display) = &display {
-                            lock_display(display)?
-                                .input(&input, cursor, error)?;
-                        }
+                        show(&input, cursor, error)?;
                     }
                     tuning::Key::InvalidInput => {
                         if let Some(display) = &display {
@@ -157,10 +149,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                             cursor -= 1;
                             input.remove(cursor);
                         }
-                        if let Some(display) = &display {
-                            lock_display(display)?
-                                .input(&input, cursor, None)?;
-                        }
+                        show(&input, cursor, None)?;
                     }
                     tuning::Key::Enter => {
                         let submission = tuning::parse_submission(&input);
@@ -216,10 +205,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                                 }
                             }
                         };
-                        if let Some(display) = &display {
-                            lock_display(display)?
-                                .input(&input, cursor, error)?;
-                        }
+                        show(&input, cursor, error)?;
                     }
                 }
             }

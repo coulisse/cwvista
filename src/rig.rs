@@ -130,10 +130,7 @@ impl Rig {
         }
         let result = (|| {
             if stop.load(Ordering::Relaxed) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "trasmissione interrotta",
-                ));
+                return Err(crate::transmit::interrupted());
             }
             // The whole message goes to the radio's keyer in one command.
             self.command(&format!("send_morse {text}"), Duration::from_secs(3))?;
@@ -144,10 +141,7 @@ impl Rig {
                 let deadline = started + Duration::from_secs_f64(units as f64 * dot);
                 while Instant::now() < deadline {
                     if stop.load(Ordering::Relaxed) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "trasmissione interrotta",
-                        ));
+                        return Err(crate::transmit::interrupted());
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -166,10 +160,7 @@ impl Rig {
             wait_until(crate::transmit::duration_units(&text))?;
             self.command("wait_morse", Duration::from_secs(35))?;
             if stop.load(Ordering::Relaxed) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "trasmissione interrotta",
-                ));
+                return Err(crate::transmit::interrupted());
             }
             Ok(())
         })();
