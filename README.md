@@ -331,6 +331,7 @@ Threads and channels keep capture, decoding, display and slow tasks separate:
 | `src/config.rs` | Command-line options, `.toml` configuration, macros |
 | `src/output.rs` | Display events, AI correction worker, Ollama checks |
 | `src/keyboard.rs` | Keyboard thread: tuning, TX input, macros, Esc |
+| `src/shutdown.rs` | Shared stop request used by all threads |
 | `src/decoder.rs` | Tone detection (Goertzel), thresholds, noise filter, WPM |
 | `src/terminal.rs` | Screen, RX/TX text, indicators |
 | `src/tuning.rs` | Keyboard and message history |

@@ -2,9 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::shutdown::Shutdown;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
@@ -293,12 +292,12 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn download(path: &Path, stop: &AtomicBool) -> Result<Database, String> {
+fn download(path: &Path, stop: &Shutdown) -> Result<Database, String> {
     download_from(URL, path, stop)
 }
 
-fn download_from(url: &str, path: &Path, stop: &AtomicBool) -> Result<Database, String> {
-    if stop.load(Ordering::Relaxed) {
+fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, String> {
+    if stop.is_requested() {
         return Err("aggiornamento interrotto".into());
     }
     let url = url.to_owned();
@@ -307,7 +306,7 @@ fn download_from(url: &str, path: &Path, stop: &AtomicBool) -> Result<Database, 
         let _ = sender.send(fetch(&url));
     });
     let data = loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_requested() {
             return Err("aggiornamento interrotto".into());
         }
         match receiver.recv_timeout(Duration::from_millis(100)) {
@@ -331,7 +330,7 @@ fn download_from(url: &str, path: &Path, stop: &AtomicBool) -> Result<Database, 
     let result = (|| {
         file.write_all(&data).map_err(|e| format!("scrittura cache CTY: {e}"))?;
         let db = read_database(&temp)?;
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_requested() {
             return Err("aggiornamento interrotto".into());
         }
         fs::rename(&temp, path).map_err(|e| format!("salvataggio cache CTY: {e}"))?;
@@ -348,7 +347,7 @@ fn download_from(url: &str, path: &Path, stop: &AtomicBool) -> Result<Database, 
 }
 
 pub fn start(
-    stop: Arc<AtomicBool>,
+    stop: Shutdown,
     mut update: impl FnMut(Result<Database, String>) + Send + 'static,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -375,13 +374,13 @@ pub fn start(
                     .ok()
                     .and_then(|modified| SystemTime::now().duration_since(modified).ok())
                     .is_some_and(|age| age < MAX_AGE);
-            if !fresh && !stop.load(Ordering::Relaxed) {
+            if !fresh && !stop.is_requested() {
                 match download(&path, &stop) {
                     Ok(db) => {
                         valid = true;
                         update(Ok(db));
                     }
-                    Err(error) if !stop.load(Ordering::Relaxed) => update(Err(format!(
+                    Err(error) if !stop.is_requested() => update(Err(format!(
                         "{error}; {}",
                         if valid {
                             "uso cache precedente"
@@ -393,10 +392,10 @@ pub fn start(
                 }
             }
             let deadline = std::time::Instant::now() + CHECK_INTERVAL;
-            while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            while !stop.is_requested() && std::time::Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(200));
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop.is_requested() {
                 break;
             }
         }
@@ -473,7 +472,7 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
         let dir = TestDir::new();
         let path = dir.0.join("cty.dat");
         fs::write(&path, SAMPLE).unwrap();
-        let stop = AtomicBool::new(false);
+        let stop = Shutdown::default();
         for (status, body, expected) in [
             ("200 OK", b"<html>invalid</html>".to_vec(), "CTY"),
             ("500 Internal Server Error", Vec::new(), "HTTP"),
@@ -510,15 +509,15 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
             accepted.send(()).unwrap();
             released.recv_timeout(Duration::from_secs(3)).unwrap();
         });
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
+        let stop = Shutdown::default();
+        let worker_stop = stop.clone();
         let worker_path = path.clone();
         let (finished, result) = mpsc::channel();
         let worker = thread::spawn(move || {
             finished.send(download_from(&url, &worker_path, &worker_stop)).unwrap();
         });
         ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
         let start = Instant::now();
         let outcome = result.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(outcome, Err(ref error) if error == "aggiornamento interrotto"));
@@ -548,7 +547,7 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
                 body.len() + 100
             ).unwrap();
         });
-        let result = download_from(&url, &path, &AtomicBool::new(false));
+        let result = download_from(&url, &path, &Shutdown::default());
         server.join().unwrap();
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);

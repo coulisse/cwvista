@@ -5,10 +5,12 @@ mod decoder;
 mod keyboard;
 mod output;
 mod rig;
+mod shutdown;
 mod terminal;
 mod transmit;
 mod tuning;
 
+use shutdown::Shutdown;
 use output::{
     check_ollama, correcting_output, lock_display, transmit_event, write_character, OutputEvent,
 };
@@ -59,9 +61,9 @@ struct Transmission {
     requests: Receiver<String>,
     busy: Arc<AtomicBool>,
     /// Set by the Esc key to interrupt the running transmission.
-    abort: Arc<AtomicBool>,
+    abort: Shutdown,
     wpm: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
+    stop: Shutdown,
 }
 
 /// Words that normally close a transmission: K, KN, AR (+) and SK (>).
@@ -74,7 +76,7 @@ fn decode_audio(
     config: &Config,
     decoded: &SyncSender<OutputEvent>,
     levels: &SyncSender<(f64, bool)>,
-    stop: &AtomicBool,
+    stop: &Shutdown,
     controls: (&AtomicU64, &AtomicBool),
     transmission: Option<Transmission>,
 ) -> io::Result<()> {
@@ -91,7 +93,7 @@ fn decode_audio(
     let mut current_frequency = config.frequency;
     let mut transmitter: Option<thread::JoinHandle<io::Result<()>>> = None;
     'audio: loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_requested() {
             break;
         }
         let mut count = 0;
@@ -102,7 +104,7 @@ fn decode_audio(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop.is_requested() {
                 break 'audio;
             }
         }
@@ -143,8 +145,8 @@ fn decode_audio(
                         .map_err(|_| io::Error::other("thread output terminato"))?;
                 }
                 let events = decoded.clone();
-                let global_stop = Arc::clone(&tx.stop);
-                let abort = Arc::clone(&tx.abort);
+                let global_stop = tx.stop.clone();
+                let abort = tx.abort.clone();
                 let wpm = Arc::clone(&tx.wpm);
                 let freq = f64::from_bits(frequency.load(Ordering::Relaxed));
                 let rate = config.rate;
@@ -156,7 +158,7 @@ fn decode_audio(
                         .send(OutputEvent::Boundary(ack_tx))
                         .map_err(|_| io::Error::other("thread output terminato"))?;
                     loop {
-                        if global_stop.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed) {
+                        if global_stop.is_requested() || abort.is_requested() {
                             events
                                 .send(OutputEvent::TransmitEnd)
                                 .map_err(|_| io::Error::other("thread output terminato"))?;
@@ -179,17 +181,17 @@ fn decode_audio(
                             .map_err(|_| io::Error::other("thread output terminato"))
                     };
                     // The transmitters watch one flag: raised by Esc or by shutdown.
-                    let stop = Arc::new(AtomicBool::new(false));
+                    let stop = Shutdown::default();
                     let finished = Arc::new(AtomicBool::new(false));
                     let watcher = {
-                        let (stop, finished) = (Arc::clone(&stop), Arc::clone(&finished));
-                        let (global_stop, abort) = (Arc::clone(&global_stop), Arc::clone(&abort));
+                        let (stop, finished) = (stop.clone(), Arc::clone(&finished));
+                        let (global_stop, abort) = (global_stop.clone(), abort.clone());
                         thread::spawn(move || {
                             while !finished.load(Ordering::Relaxed) {
-                                if global_stop.load(Ordering::Relaxed)
-                                    || abort.load(Ordering::Relaxed)
+                                if global_stop.is_requested()
+                                    || abort.is_requested()
                                 {
-                                    stop.store(true, Ordering::Relaxed);
+                                    stop.request();
                                     break;
                                 }
                                 thread::sleep(Duration::from_millis(5));
@@ -197,10 +199,10 @@ fn decode_audio(
                         })
                     };
                     let result = if let Some(rig) = rig {
-                        rig.transmit(&text, &stop, &mut on_character)
+                        rig.transmit(&text, stop.as_atomic(), &mut on_character)
                     } else {
                         transmit::transmit(
-                            &text, freq, wpm.load(Ordering::Relaxed), rate, &device, &stop,
+                            &text, freq, wpm.load(Ordering::Relaxed), rate, &device, stop.as_atomic(),
                             on_character,
                         )
                     };
@@ -210,8 +212,8 @@ fn decode_audio(
                         // Interrupted by Esc: end cleanly, the program keeps running.
                         Err(error)
                             if error.kind() == io::ErrorKind::Interrupted
-                                && abort.load(Ordering::Relaxed)
-                                && !global_stop.load(Ordering::Relaxed) => {}
+                                && abort.is_requested()
+                                && !global_stop.is_requested() => {}
                         other => other?,
                     }
                     events
@@ -275,7 +277,7 @@ fn decode_audio(
     }
     if let Some(worker) = transmitter {
         if let Some(tx) = &transmission {
-            tx.stop.store(true, Ordering::Relaxed);
+            tx.stop.request();
         }
         let result = worker
             .join()
@@ -287,7 +289,7 @@ fn decode_audio(
         }
         return Ok(());
     }
-    if stop.load(Ordering::Relaxed) {
+    if stop.is_requested() {
         return Ok(());
     }
     for item in decoder.finish(samples_read as f64 / config.rate as f64) {
@@ -300,7 +302,7 @@ fn decode_audio(
 
 struct StoppableReader<'a, R> {
     input: R,
-    stop: &'a AtomicBool,
+    stop: &'a Shutdown,
 }
 
 impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
@@ -311,7 +313,7 @@ impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
             revents: 0,
         };
         loop {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.is_requested() {
                 return Ok(0);
             }
             let result = unsafe { libc::poll(&mut descriptor, 1, 100) };
@@ -336,7 +338,7 @@ fn capture(
     config: Config,
     decoded: SyncSender<OutputEvent>,
     levels: SyncSender<(f64, bool)>,
-    stop: Arc<AtomicBool>,
+    stop: Shutdown,
     frequency: Arc<AtomicU64>,
     noise_filter: Arc<AtomicBool>,
     transmission: Option<Transmission>,
@@ -385,9 +387,9 @@ fn capture(
         transmission,
     );
     if result.is_err() {
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
     }
-    if (result.is_err() || stop.load(Ordering::Relaxed)) && child.try_wait()?.is_none() {
+    if (result.is_err() || stop.is_requested()) && child.try_wait()?.is_none() {
         if let Err(error) = child.kill() {
             if child.try_wait()?.is_none() {
                 return Err(error);
@@ -396,7 +398,7 @@ fn capture(
     }
     let status = child.wait()?;
     result?;
-    if !status.success() && !stop.load(Ordering::Relaxed) {
+    if !status.success() && !stop.is_requested() {
         return Err(io::Error::other(format!("arecord terminato con {status}")));
     }
     Ok(())
@@ -485,13 +487,13 @@ fn run(config: Config) -> io::Result<()> {
         None
     };
     let output_display = display.clone();
-    let stop = Arc::new(AtomicBool::new(false));
-    let output_stop = Arc::clone(&stop);
+    let stop = Shutdown::default();
+    let output_stop = stop.clone();
     let frequency = Arc::new(AtomicU64::new(config.frequency.to_bits()));
     let noise_filter = Arc::new(AtomicBool::new(false));
-    let keyboard_done = Arc::new(AtomicBool::new(false));
+    let keyboard_done = Shutdown::default();
     let rig_thread = rig.map(|rig| {
-        let done = Arc::clone(&keyboard_done);
+        let done = keyboard_done.clone();
         let display = display.clone();
         thread::spawn(move || {
             let mut last = radio_frequency;
@@ -502,9 +504,9 @@ fn run(config: Config) -> io::Result<()> {
                     eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
                 }
             }
-            while !done.load(Ordering::Relaxed) {
+            while !done.is_requested() {
                 for _ in 0..10 {
-                    if done.load(Ordering::Relaxed) {
+                    if done.is_requested() {
                         return;
                     }
                     thread::sleep(Duration::from_millis(100));
@@ -562,10 +564,10 @@ fn run(config: Config) -> io::Result<()> {
     });
     let (transmit_tx, transmit_rx) = mpsc::sync_channel::<String>(1);
     let transmit_busy = Arc::new(AtomicBool::new(false));
-    let transmit_abort = Arc::new(AtomicBool::new(false));
+    let transmit_abort = Shutdown::default();
     let mut signal_guard = None;
     let keyboard = if interactive {
-        let guard = tuning::SignalGuard::register(Arc::clone(&stop))?;
+        let guard = tuning::SignalGuard::register(stop.to_arc())?;
         let keyboard = tuning::Keyboard::open()?;
         if keyboard.is_some() {
             signal_guard = Some(guard);
@@ -583,7 +585,7 @@ fn run(config: Config) -> io::Result<()> {
     let callsign_thread = if config.callsigns {
         display.as_ref().map(|display| {
             let display = Arc::clone(display);
-            callsign::start(Arc::clone(&keyboard_done), move |result| {
+            callsign::start(keyboard_done.clone(), move |result| {
                 match display.lock() {
                     Ok(mut display) => {
                         if let Err(error) = display.callsign_database(result) {
@@ -601,11 +603,11 @@ fn run(config: Config) -> io::Result<()> {
         let context = keyboard::Context {
             frequency: Arc::clone(&frequency),
             noise_filter: Arc::clone(&noise_filter),
-            done: Arc::clone(&keyboard_done),
-            stop: Arc::clone(&stop),
+            done: keyboard_done.clone(),
+            stop: stop.clone(),
             display: display.clone(),
             busy: Arc::clone(&transmit_busy),
-            abort: Arc::clone(&transmit_abort),
+            abort: transmit_abort.clone(),
             transmit_tx: transmit_tx.clone(),
             max_frequency: config.rate as f64 / 4.0,
             macros: config.macro_texts.clone(),
@@ -622,7 +624,7 @@ fn run(config: Config) -> io::Result<()> {
                 output_wpm,
                 corrector,
                 status,
-                Arc::clone(&output_stop),
+                output_stop.clone(),
             )
         } else {
             for event in decoded_rx {
@@ -644,14 +646,14 @@ fn run(config: Config) -> io::Result<()> {
                     event => transmit_event(event, &output_display),
                 };
                 if let Err(error) = result {
-                    output_stop.store(true, Ordering::Relaxed);
+                    output_stop.request();
                     return Err(error);
                 }
             }
             Ok(())
         };
         if result.is_err() {
-            output_stop.store(true, Ordering::Relaxed);
+            output_stop.request();
         }
         result?;
         if let Some(display) = finish_display {
@@ -700,9 +702,9 @@ fn run(config: Config) -> io::Result<()> {
     let transmission = keyboard_thread.as_ref().map(|_| Transmission {
         requests: transmit_rx,
         busy: transmit_busy,
-        abort: Arc::clone(&transmit_abort),
+        abort: transmit_abort.clone(),
         wpm: Arc::clone(&wpm),
-        stop: Arc::clone(&stop),
+        stop: stop.clone(),
     });
     let processing = thread::spawn(move || {
         capture(
@@ -718,7 +720,7 @@ fn run(config: Config) -> io::Result<()> {
     let processing_result = processing
         .join()
         .unwrap_or_else(|_| Err(io::Error::other("thread decoder interrotto")));
-    keyboard_done.store(true, Ordering::Relaxed);
+    keyboard_done.request();
     if let Some(thread) = rig_thread {
         thread.join().map_err(|_| io::Error::other("thread radio interrotto"))?;
     }
@@ -915,7 +917,7 @@ mod tests {
             &config,
             &decoded_tx,
             &levels_tx,
-            &AtomicBool::new(false),
+            &Shutdown::default(),
             (&frequency, &AtomicBool::new(false)),
             None,
         )
@@ -966,7 +968,7 @@ mod tests {
             &config,
             &decoded_tx,
             &levels_tx,
-            &AtomicBool::new(false),
+            &Shutdown::default(),
             (&frequency, &AtomicBool::new(false)),
             None,
         )
@@ -1000,7 +1002,7 @@ mod tests {
                 &config,
                 &decoded_tx,
                 &levels_tx,
-                &AtomicBool::new(false),
+                &Shutdown::default(),
                 (&frequency, &AtomicBool::new(false)),
                 None,
             )
@@ -1062,7 +1064,7 @@ mod tests {
                 &config,
                 &decoded_tx,
                 &levels_tx,
-                &AtomicBool::new(false),
+                &Shutdown::default(),
                 (&frequency, &AtomicBool::new(true)),
                 None,
             )

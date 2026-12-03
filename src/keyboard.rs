@@ -1,5 +1,6 @@
 //! Keyboard thread: tuning keys, TX input line, macros and Esc.
 
+use crate::shutdown::Shutdown;
 use crate::output::{lock_display, DisplayHandle};
 use crate::{transmit, tuning};
 use std::io::{self, Write};
@@ -11,13 +12,13 @@ use std::sync::Arc;
 pub struct Context {
     pub frequency: Arc<AtomicU64>,
     pub noise_filter: Arc<AtomicBool>,
-    pub done: Arc<AtomicBool>,
-    pub stop: Arc<AtomicBool>,
+    pub done: Shutdown,
+    pub stop: Shutdown,
     pub display: Option<DisplayHandle>,
     /// True while a transmission is queued or running.
     pub busy: Arc<AtomicBool>,
     /// Raised by Esc to interrupt the running transmission.
-    pub abort: Arc<AtomicBool>,
+    pub abort: Shutdown,
     pub transmit_tx: SyncSender<String>,
     pub max_frequency: f64,
     pub macros: [Option<String>; 12],
@@ -45,7 +46,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
             lock_display(display)?
                 .input(&input, cursor, None)?;
         }
-        while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        while !done.is_requested() && !stop.is_requested() {
             for key in keyboard.read_keys()? {
                 match key {
                     tuning::Key::Tune(delta) => {
@@ -121,7 +122,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                     tuning::Key::Escape => {
                         // Stop a transmission in progress; otherwise Esc does nothing.
                         if busy.load(Ordering::SeqCst) {
-                            abort.store(true, Ordering::SeqCst);
+                            abort.request();
                         }
                     }
                     tuning::Key::Macro(number) => {
@@ -198,7 +199,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                                 {
                                     Some("Trasmissione gia in corso".into())
                                 } else {
-                                    abort.store(false, Ordering::SeqCst);
+                                    abort.clear();
                                     if transmit_tx.send(text.clone()).is_err() {
                                         return Err(io::Error::other(
                                             "thread decoder terminato",
@@ -227,7 +228,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
     })();
     let restore = keyboard.restore();
     if result.is_err() || restore.is_err() {
-        stop.store(true, Ordering::Relaxed);
+        stop.request();
     }
     result.and(restore)
 }

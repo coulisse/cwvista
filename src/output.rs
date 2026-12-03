@@ -6,7 +6,8 @@ use crate::decoder::Decoded;
 use crate::terminal;
 use std::env;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::shutdown::Shutdown;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -209,7 +210,7 @@ pub fn correcting_output(
     wpm: Arc<AtomicU32>,
     mut corrector: Corrector,
     log_status: bool,
-    stop: Arc<AtomicBool>,
+    stop: Shutdown,
 ) -> io::Result<()> {
     let (jobs, job_rx) = mpsc::channel::<Job>();
     let (reply_tx, replies) = mpsc::channel::<io::Result<Reply>>();
@@ -277,7 +278,7 @@ pub fn correcting_output(
     let mut pending = 0usize;
     let mut last_character = Instant::now();
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_requested() {
             return Ok(());
         }
         while let Ok(reply) = replies.try_recv() {
@@ -374,7 +375,7 @@ pub fn correcting_output(
     }
     drop(jobs);
     while pending > 0 {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_requested() {
             return Ok(());
         }
         match replies.recv_timeout(Duration::from_millis(100)) {
