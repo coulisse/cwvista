@@ -317,9 +317,8 @@ fn corrected_prefix(original: &str, corrected: &str, commit_chars: usize) -> io:
         .copied()
         .filter(|&j| !ends_at_space || after[j - 1].is_whitespace())
         .collect::<Vec<_>>();
-    let boundary = (!aligned.is_empty())
-        .then_some(aligned)
-        .unwrap_or(candidates)
+    let pool = if aligned.is_empty() { candidates } else { aligned };
+    let boundary = pool
         .into_iter()
         .min_by_key(|&j| {
             (

@@ -124,7 +124,7 @@ fn build_macros(
     Ok(texts)
 }
 
-fn normalize_mycallsign(callsign: &mut String) -> Result<(), String> {
+fn normalize_mycallsign(callsign: &mut str) -> Result<(), String> {
     if !callsign::plausible_base_callsign(callsign) {
         return Err("--mycallsign: nominativo base non valido".into());
     }

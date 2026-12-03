@@ -484,7 +484,7 @@ mod tests {
             detector.set_noise_filter(enabled);
             let mut decoder = Decoder::new(20.0);
             noise
-                .chunks_exact(32)
+                .as_chunks::<32>().0.iter()
                 .enumerate()
                 .map(|(i, block)| {
                     let (_, tone) = detector.process(block);

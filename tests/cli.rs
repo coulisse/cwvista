@@ -1109,7 +1109,7 @@ fn assert_rejected_response_recovers(first_response: &'static str, warning: &str
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), vec!["SOS SOS"; 8].join(" "));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), ["SOS SOS"; 8].join(" "));
     assert!(String::from_utf8_lossy(&output.stderr).contains(warning));
 }
 

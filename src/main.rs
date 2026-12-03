@@ -1,3 +1,4 @@
+mod audio;
 mod callsign;
 mod config;
 mod correction;
@@ -10,384 +11,23 @@ mod terminal;
 mod transmit;
 mod tuning;
 
+use audio::{capture, SignalSampler, Transmission};
 use shutdown::Shutdown;
 use output::{
-    check_ollama, correcting_output, emit, lock_display, transmit_event, write_character, OutputEvent,
+    check_ollama, correcting_output, lock_display, transmit_event, write_character, OutputEvent,
 };
 use config::{parse_args, Config, HELP};
 use correction::Corrector;
-use decoder::{Decoder, Detector};
 use std::fs::OpenOptions;
-use std::io::{self, IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct SignalSampler {
-    since: Instant,
-    total: f64,
-    count: usize,
-    samples: Vec<(Instant, f64)>,
-}
-
-impl SignalSampler {
-    fn new(now: Instant) -> Self {
-        Self {
-            since: now,
-            total: 0.0,
-            count: 0,
-            samples: Vec::new(),
-        }
-    }
-
-    fn record(&mut self, now: Instant, level: f64) {
-        self.total += level;
-        self.count += 1;
-        if now.duration_since(self.since) >= terminal::SIGNAL_INTERVAL {
-            self.samples.push((now, self.total / self.count as f64));
-            self.since = now;
-            self.total = 0.0;
-            self.count = 0;
-        }
-    }
-}
-
-struct Transmission {
-    requests: Receiver<String>,
-    busy: Arc<AtomicBool>,
-    /// Set by the Esc key to interrupt the running transmission.
-    abort: Shutdown,
-    wpm: Arc<AtomicU32>,
-    stop: Shutdown,
-}
-
-/// Words that normally close a transmission: K, KN, AR (+) and SK (>).
-fn ends_over(word: &str) -> bool {
-    matches!(word, "K" | "(" | "+" | ">")
-}
-
-fn decode_audio(
-    mut input: impl Read,
-    config: &Config,
-    decoded: &SyncSender<OutputEvent>,
-    levels: &SyncSender<(f64, bool)>,
-    stop: &Shutdown,
-    controls: (&AtomicU64, &AtomicBool),
-    transmission: Option<Transmission>,
-) -> io::Result<()> {
-    let (frequency, noise_filter) = controls;
-    let block_size = (config.rate as usize * 4) / 1000;
-    let mut detector = Detector::new(config.rate, config.frequency, config.threshold);
-    let mut decoder = Decoder::new(config.wpm);
-    let mut bytes = vec![0u8; block_size * 2];
-    let mut samples = vec![0i16; block_size];
-    let mut samples_read = 0u64;
-    let mut last_tone_sample = 0u64;
-    let mut received_since_pause = false;
-    let mut word = String::new();
-    let mut current_frequency = config.frequency;
-    let mut transmitter: Option<thread::JoinHandle<io::Result<()>>> = None;
-    'audio: loop {
-        if stop.is_requested() {
-            break;
-        }
-        let mut count = 0;
-        while count < bytes.len() {
-            match input.read(&mut bytes[count..]) {
-                Ok(0) => break,
-                Ok(n) => count += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-            if stop.is_requested() {
-                break 'audio;
-            }
-        }
-        if count % 2 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "PCM incompleto: ultimo campione troncato",
-            ));
-        }
-        if count == 0 {
-            break;
-        }
-        if let Some(tx) = &transmission {
-            if transmitter
-                .as_ref()
-                .is_some_and(|thread| thread.is_finished())
-            {
-                transmitter
-                    .take()
-                    .unwrap()
-                    .join()
-                    .map_err(|_| io::Error::other("thread trasmissione interrotto"))??;
-                tx.busy.store(false, Ordering::SeqCst);
-                detector = Detector::new(config.rate, current_frequency, config.threshold);
-                decoder = Decoder::new(f64::from(tx.wpm.load(Ordering::Relaxed)).max(1.0));
-                samples_read = 0;
-                last_tone_sample = 0;
-                received_since_pause = false;
-                continue;
-            }
-            if transmitter.is_some() {
-                continue;
-            }
-            if let Ok(text) = tx.requests.try_recv() {
-                for item in decoder.finish(samples_read as f64 / config.rate as f64) {
-                    emit(&decoded, OutputEvent::Received(item))?;
-                }
-                let events = decoded.clone();
-                let global_stop = tx.stop.clone();
-                let abort = tx.abort.clone();
-                let wpm = Arc::clone(&tx.wpm);
-                let freq = f64::from_bits(frequency.load(Ordering::Relaxed));
-                let rate = config.rate;
-                let device = config.output_device.clone();
-                let rig = config.rigctld.map(rig::Rig::new);
-                transmitter = Some(thread::spawn(move || {
-                    let (ack_tx, ack_rx) = mpsc::channel();
-                    emit(&events, OutputEvent::Boundary(ack_tx))?;
-                    loop {
-                        if global_stop.is_requested() || abort.is_requested() {
-                            emit(&events, OutputEvent::TransmitEnd)?;
-                            return Ok(());
-                        }
-                        match ack_rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(()) => break,
-                            Err(RecvTimeoutError::Timeout) => continue,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                return Err(io::Error::other("thread output terminato"))
-                            }
-                        }
-                    }
-                    emit(&events, OutputEvent::TransmitStart(text.clone()))?;
-                    let mut on_character = |c| {
-                        emit(&events, OutputEvent::Transmitted(c))
-                    };
-                    // The transmitters watch one flag: raised by Esc or by shutdown.
-                    let stop = Shutdown::default();
-                    let finished = Arc::new(AtomicBool::new(false));
-                    let watcher = {
-                        let (stop, finished) = (stop.clone(), Arc::clone(&finished));
-                        let (global_stop, abort) = (global_stop.clone(), abort.clone());
-                        thread::spawn(move || {
-                            while !finished.load(Ordering::Relaxed) {
-                                if global_stop.is_requested()
-                                    || abort.is_requested()
-                                {
-                                    stop.request();
-                                    break;
-                                }
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                        })
-                    };
-                    let result = if let Some(rig) = rig {
-                        rig.transmit(&text, stop.as_atomic(), &mut on_character)
-                    } else {
-                        transmit::transmit(
-                            &text, freq, wpm.load(Ordering::Relaxed), rate, &device, stop.as_atomic(),
-                            on_character,
-                        )
-                    };
-                    finished.store(true, Ordering::Relaxed);
-                    let _ = watcher.join();
-                    match result {
-                        // Interrupted by Esc: end cleanly, the program keeps running.
-                        Err(error)
-                            if error.kind() == io::ErrorKind::Interrupted
-                                && abort.is_requested()
-                                && !global_stop.is_requested() => {}
-                        other => other?,
-                    }
-                    emit(&events, OutputEvent::TransmitEnd)
-                }));
-                continue;
-            }
-        }
-        bytes[count..].fill(0);
-        for (sample, pair) in samples.iter_mut().zip(bytes.chunks_exact(2)) {
-            *sample = i16::from_le_bytes([pair[0], pair[1]]);
-        }
-        samples_read += (count / 2) as u64;
-        let target = f64::from_bits(frequency.load(Ordering::Relaxed));
-        if target != current_frequency {
-            detector.set_frequency(target);
-            current_frequency = target;
-        }
-        detector.set_noise_filter(noise_filter.load(Ordering::Relaxed));
-        let (magnitude, tone) = detector.process(&samples);
-        if tone {
-            last_tone_sample = samples_read;
-        }
-        match levels.try_send((magnitude, tone)) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(io::Error::other("thread livello terminato"))
-            }
-        }
-        for item in decoder.update(tone, samples_read as f64 / config.rate as f64) {
-            received_since_pause = true;
-            let end_of_over = item.character == ' ' && ends_over(&word);
-            if item.character == ' ' {
-                word.clear();
-            } else {
-                word.push(item.character);
-            }
-            emit(&decoded, OutputEvent::Received(item))?;
-            if end_of_over {
-                emit(&decoded, OutputEvent::Pause)?;
-                received_since_pause = false;
-            }
-        }
-        if !tone
-            && received_since_pause
-            && samples_read.saturating_sub(last_tone_sample) >= u64::from(config.rate) * 2
-        {
-            emit(&decoded, OutputEvent::Pause)?;
-            received_since_pause = false;
-        }
-        if count < bytes.len() {
-            break;
-        }
-    }
-    if let Some(worker) = transmitter {
-        if let Some(tx) = &transmission {
-            tx.stop.request();
-        }
-        let result = worker
-            .join()
-            .map_err(|_| io::Error::other("thread trasmissione interrotto"))?;
-        if let Err(error) = result {
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-        return Ok(());
-    }
-    if stop.is_requested() {
-        return Ok(());
-    }
-    for item in decoder.finish(samples_read as f64 / config.rate as f64) {
-        emit(&decoded, OutputEvent::Received(item))?;
-    }
-    Ok(())
-}
-
-struct StoppableReader<'a, R> {
-    input: R,
-    stop: &'a Shutdown,
-}
-
-impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let mut descriptor = libc::pollfd {
-            fd: self.input.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        loop {
-            if self.stop.is_requested() {
-                return Ok(0);
-            }
-            let result = unsafe { libc::poll(&mut descriptor, 1, 100) };
-            if result < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if descriptor.revents & libc::POLLNVAL != 0 {
-                return Err(io::Error::other("descrittore audio non valido"));
-            }
-            if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                return self.input.read(bytes);
-            }
-        }
-    }
-}
-
-fn capture(
-    config: Config,
-    decoded: SyncSender<OutputEvent>,
-    levels: SyncSender<(f64, bool)>,
-    stop: Shutdown,
-    frequency: Arc<AtomicU64>,
-    noise_filter: Arc<AtomicBool>,
-    transmission: Option<Transmission>,
-) -> io::Result<()> {
-    if config.stdin {
-        return decode_audio(
-            StoppableReader {
-                input: io::stdin().lock(),
-                stop: &stop,
-            },
-            &config,
-            &decoded,
-            &levels,
-            &stop,
-            (&frequency, &noise_filter),
-            transmission,
-        );
-    }
-    let mut child = Command::new("arecord")
-        .args([
-            "-q",
-            "-D",
-            &config.device,
-            "-t",
-            "raw",
-            "-f",
-            "S16_LE",
-            "-c",
-            "1",
-            "-r",
-        ])
-        .arg(config.rate.to_string())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("impossibile avviare arecord: {e}")))?;
-    let result = decode_audio(
-        StoppableReader {
-            input: child.stdout.take().expect("stdout configurato"),
-            stop: &stop,
-        },
-        &config,
-        &decoded,
-        &levels,
-        &stop,
-        (&frequency, &noise_filter),
-        transmission,
-    );
-    if result.is_err() {
-        stop.request();
-    }
-    if (result.is_err() || stop.is_requested()) && child.try_wait()?.is_none() {
-        if let Err(error) = child.kill() {
-            if child.try_wait()?.is_none() {
-                return Err(error);
-            }
-        }
-    }
-    let status = child.wait()?;
-    result?;
-    if !status.success() && !stop.is_requested() {
-        return Err(io::Error::other(format!("arecord terminato con {status}")));
-    }
-    Ok(())
-}
-
-fn run(config: Config) -> io::Result<()> {
-    let rig = config.rigctld.map(rig::Rig::new);
-    let radio_frequency = rig.as_ref().map(rig::Rig::frequency).transpose()?;
-    let status = config.status;
+fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
     let model = config.ollama_model.clone();
     let port = config.ollama_port;
     let prompt = if config.ollama {
@@ -442,6 +82,185 @@ fn run(config: Config) -> io::Result<()> {
     } else {
         None
     };
+    Ok(corrector)
+}
+
+fn rig_monitor(
+    rig: rig::Rig,
+    radio_frequency: Option<u64>,
+    display: Option<Arc<Mutex<terminal::Display>>>,
+    done: Shutdown,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last = radio_frequency;
+        let mut last_strength = terminal::RadioStrength::Unavailable;
+        let mut strength_failed = false;
+        if display.is_none() {
+            if let Some(value) = last {
+                eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
+            }
+        }
+        while !done.is_requested() {
+            for _ in 0..10 {
+                if done.is_requested() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let value = match rig.frequency() {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    if last.is_some() {
+                        eprintln!("cwvista: lettura frequenza radio fallita: {error}");
+                    }
+                    None
+                }
+            };
+            let strength = if display.is_some() {
+                match rig.strength() {
+                    Ok(value) => {
+                        strength_failed = false;
+                        terminal::RadioStrength::Measured(value)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                        strength_failed = false;
+                        terminal::RadioStrength::Unsupported
+                    }
+                    Err(error) => {
+                        if !strength_failed {
+                            eprintln!("cwvista: lettura S-meter radio fallita: {error}");
+                        }
+                        strength_failed = true;
+                        terminal::RadioStrength::Unavailable
+                    }
+                }
+            } else {
+                last_strength
+            };
+            if value != last || strength != last_strength {
+                if let Some(display) = &display {
+                    match display.lock() {
+                        Ok(mut display) => {
+                            display.set_radio_frequency(value);
+                            display.set_radio_strength(strength);
+                            if let Err(error) = display.redraw() {
+                                eprintln!("cwvista: errore visualizzazione radio: {error}");
+                            }
+                        }
+                        Err(_) => eprintln!("cwvista: blocco output radio danneggiato"),
+                    }
+                } else if let Some(value) = value {
+                    eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
+                }
+                last = value;
+                last_strength = strength;
+            }
+        }
+    })
+}
+
+fn run_output(
+    decoded_rx: Receiver<OutputEvent>,
+    output_display: Option<Arc<Mutex<terminal::Display>>>,
+    output_wpm: Arc<AtomicU32>,
+    corrector: Option<Corrector>,
+    status: bool,
+    output_stop: Shutdown,
+) -> io::Result<()> {
+    let finish_display = output_display.clone();
+    let result = if let Some(corrector) = corrector {
+        correcting_output(
+            decoded_rx,
+            output_display,
+            output_wpm,
+            corrector,
+            status,
+            output_stop.clone(),
+        )
+    } else {
+        for event in decoded_rx {
+            let result = match event {
+                OutputEvent::Received(item) => {
+                    write_character(item, &output_display, &output_wpm)
+                }
+                OutputEvent::Pause => {
+                    if let Some(display) = &output_display {
+                        lock_display(display)?
+                            .receive_pause()
+                    } else {
+                        Ok(())
+                    }
+                }
+                OutputEvent::Boundary(ack) => ack
+                    .send(())
+                    .map_err(|_| io::Error::other("thread trasmissione terminato")),
+                event => transmit_event(event, &output_display),
+            };
+            if let Err(error) = result {
+                output_stop.request();
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
+    if result.is_err() {
+        output_stop.request();
+    }
+    result?;
+    if let Some(display) = finish_display {
+        lock_display(&display)?
+            .finish_callsign()?;
+    }
+    Ok(())
+}
+
+fn run_meter(
+    level_rx: Receiver<(f64, bool)>,
+    display: Option<Arc<Mutex<terminal::Display>>>,
+    meter_wpm: Arc<AtomicU32>,
+    status: bool,
+) -> io::Result<()> {
+    let mut last_update = Instant::now() - Duration::from_secs(1);
+    let mut window_peak = 0.0_f64;
+    let mut tone_in_window = false;
+    let mut signal = SignalSampler::new(Instant::now());
+    for (level, tone) in level_rx {
+        window_peak = window_peak.max(level);
+        tone_in_window |= tone;
+        if display.is_some() {
+            signal.record(Instant::now(), level);
+        }
+        let interval = if display.is_some() { 100 } else { 250 };
+        if (status || display.is_some())
+            && last_update.elapsed() >= Duration::from_millis(interval)
+        {
+            if let Some(display) = &display {
+                lock_display(display)?
+                    .level(level, window_peak, tone_in_window, &signal.samples)?;
+                signal.samples.clear();
+            } else {
+                let stderr = io::stderr();
+                let mut stderr = stderr.lock();
+                writeln!(
+                    stderr,
+                    "Livello: {level:.3}  WPM: {:3}",
+                    meter_wpm.load(Ordering::Relaxed)
+                )?;
+                stderr.flush()?;
+            }
+            last_update = Instant::now();
+            window_peak = 0.0;
+            tone_in_window = false;
+        }
+    }
+    Ok(())
+}
+
+fn run(config: Config) -> io::Result<()> {
+    let rig = config.rigctld.map(rig::Rig::new);
+    let radio_frequency = rig.as_ref().map(rig::Rig::frequency).transpose()?;
+    let status = config.status;
+    let corrector = build_corrector(&config)?;
     let ollama = corrector.is_some();
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<OutputEvent>(128);
     let (level_tx, level_rx) = mpsc::sync_channel::<(f64, bool)>(32);
@@ -473,74 +292,7 @@ fn run(config: Config) -> io::Result<()> {
     let noise_filter = Arc::new(AtomicBool::new(false));
     let keyboard_done = Shutdown::default();
     let rig_thread = rig.map(|rig| {
-        let done = keyboard_done.clone();
-        let display = display.clone();
-        thread::spawn(move || {
-            let mut last = radio_frequency;
-            let mut last_strength = terminal::RadioStrength::Unavailable;
-            let mut strength_failed = false;
-            if display.is_none() {
-                if let Some(value) = last {
-                    eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
-                }
-            }
-            while !done.is_requested() {
-                for _ in 0..10 {
-                    if done.is_requested() {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                let value = match rig.frequency() {
-                    Ok(value) => Some(value),
-                    Err(error) => {
-                        if last.is_some() {
-                            eprintln!("cwvista: lettura frequenza radio fallita: {error}");
-                        }
-                        None
-                    }
-                };
-                let strength = if display.is_some() {
-                    match rig.strength() {
-                        Ok(value) => {
-                            strength_failed = false;
-                            terminal::RadioStrength::Measured(value)
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                            strength_failed = false;
-                            terminal::RadioStrength::Unsupported
-                        }
-                        Err(error) => {
-                            if !strength_failed {
-                                eprintln!("cwvista: lettura S-meter radio fallita: {error}");
-                            }
-                            strength_failed = true;
-                            terminal::RadioStrength::Unavailable
-                        }
-                    }
-                } else {
-                    last_strength
-                };
-                if value != last || strength != last_strength {
-                    if let Some(display) = &display {
-                        match display.lock() {
-                            Ok(mut display) => {
-                                display.set_radio_frequency(value);
-                                display.set_radio_strength(strength);
-                                if let Err(error) = display.redraw() {
-                                    eprintln!("cwvista: errore visualizzazione radio: {error}");
-                                }
-                            }
-                            Err(_) => eprintln!("cwvista: blocco output radio danneggiato"),
-                        }
-                    } else if let Some(value) = value {
-                        eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
-                    }
-                    last = value;
-                    last_strength = strength;
-                }
-            }
-        })
+        rig_monitor(rig, radio_frequency, display.clone(), keyboard_done.clone())
     });
     let (transmit_tx, transmit_rx) = mpsc::sync_channel::<String>(1);
     let transmit_busy = Arc::new(AtomicBool::new(false));
@@ -595,90 +347,11 @@ fn run(config: Config) -> io::Result<()> {
         thread::spawn(move || keyboard::run(keyboard, context))
     });
 
-    let output = thread::spawn(move || -> io::Result<()> {
-        let finish_display = output_display.clone();
-        let result = if let Some(corrector) = corrector {
-            correcting_output(
-                decoded_rx,
-                output_display,
-                output_wpm,
-                corrector,
-                status,
-                output_stop.clone(),
-            )
-        } else {
-            for event in decoded_rx {
-                let result = match event {
-                    OutputEvent::Received(item) => {
-                        write_character(item, &output_display, &output_wpm)
-                    }
-                    OutputEvent::Pause => {
-                        if let Some(display) = &output_display {
-                            lock_display(display)?
-                                .receive_pause()
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    OutputEvent::Boundary(ack) => ack
-                        .send(())
-                        .map_err(|_| io::Error::other("thread trasmissione terminato")),
-                    event => transmit_event(event, &output_display),
-                };
-                if let Err(error) = result {
-                    output_stop.request();
-                    return Err(error);
-                }
-            }
-            Ok(())
-        };
-        if result.is_err() {
-            output_stop.request();
-        }
-        result?;
-        if let Some(display) = finish_display {
-            lock_display(&display)?
-                .finish_callsign()?;
-        }
-        Ok(())
+    let output = thread::spawn(move || {
+        run_output(decoded_rx, output_display, output_wpm, corrector, status, output_stop)
     });
     let meter_wpm = Arc::clone(&wpm);
-    let meter = thread::spawn(move || -> io::Result<()> {
-        let mut last_update = Instant::now() - Duration::from_secs(1);
-        let mut window_peak = 0.0_f64;
-        let mut tone_in_window = false;
-        let mut signal = SignalSampler::new(Instant::now());
-        for (level, tone) in level_rx {
-            window_peak = window_peak.max(level);
-            tone_in_window |= tone;
-            if display.is_some() {
-                signal.record(Instant::now(), level);
-            }
-            let interval = if display.is_some() { 100 } else { 250 };
-            if (status || display.is_some())
-                && last_update.elapsed() >= Duration::from_millis(interval)
-            {
-                if let Some(display) = &display {
-                    lock_display(display)?
-                        .level(level, window_peak, tone_in_window, &signal.samples)?;
-                    signal.samples.clear();
-                } else {
-                    let stderr = io::stderr();
-                    let mut stderr = stderr.lock();
-                    writeln!(
-                        stderr,
-                        "Livello: {level:.3}  WPM: {:3}",
-                        meter_wpm.load(Ordering::Relaxed)
-                    )?;
-                    stderr.flush()?;
-                }
-                last_update = Instant::now();
-                window_peak = 0.0;
-                tone_in_window = false;
-            }
-        }
-        Ok(())
-    });
+    let meter = thread::spawn(move || run_meter(level_rx, display, meter_wpm, status));
     let transmission = keyboard_thread.as_ref().map(|_| Transmission {
         requests: transmit_rx,
         busy: transmit_busy,
@@ -746,7 +419,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::decode_audio;
     use crate::correction::Job;
+    use std::io::Read;
     use crate::output::{submit, window_bounds};
     use std::f64::consts::PI;
     use std::path::PathBuf;
@@ -852,7 +527,7 @@ mod tests {
                 self.frequency.store(1200.0f64.to_bits(), Ordering::Relaxed);
             }
             let samples_per_block = bytes.len() / 2;
-            for (index, pair) in bytes.chunks_exact_mut(2).enumerate() {
+            for (index, pair) in bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let sample = if (160..210).contains(&self.block) {
                     let position = self.block * samples_per_block + index;
                     (12000.0 * (2.0 * PI * 1200.0 * position as f64 / 8000.0).sin()) as i16
