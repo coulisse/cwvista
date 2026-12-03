@@ -437,7 +437,7 @@ fn mock_ollama(status: &str, body: &str) -> (u16, thread::JoinHandle<String>) {
 }
 
 #[test]
-fn missing_model_fails_before_reading_audio() {
+fn missing_model_disables_ai_and_continues() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -454,7 +454,7 @@ fn missing_model_fails_before_reading_audio() {
         .unwrap();
         body
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
         .args([
             "--stdin",
             "--ollama",
@@ -463,29 +463,18 @@ fn missing_model_fails_before_reading_audio() {
             "--ollama-port",
             &port.to_string(),
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stdin(Stdio::null())
+        .output()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("il programma ha atteso l'audio prima di segnalare il modello mancante");
-        }
-        thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().unwrap();
     let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
     assert_eq!(request["model"], "qwen3:8b");
-    assert!(!output.status.success());
+    assert!(output.status.success());
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("qwen3:8b"));
     assert!(error.contains("non installato"));
     assert!(error.contains("ollama pull qwen3:8b"));
+    assert!(error.contains("correzione AI disattivata"));
 }
 
 #[test]
@@ -498,9 +487,10 @@ fn unavailable_ollama_is_distinguished_from_missing_model() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert!(output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("impossibile verificare il modello Ollama"));
+    assert!(error.contains("correzione AI disattivata"));
     assert!(!error.contains("non installato"));
 }
 
@@ -539,7 +529,7 @@ fn invalid_preflight_responses_are_not_reported_as_missing_models() {
             .output()
             .unwrap();
         server.join().unwrap();
-        assert!(!output.status.success());
+        assert!(output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(expected), "{error}");
         assert!(!error.contains("non installato"));

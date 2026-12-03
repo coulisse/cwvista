@@ -7,6 +7,9 @@ pub struct Decoded {
     pub wpm: u32,
 }
 
+/// Minimum ratio between tone and average off-tone noise for the NR filter.
+const NR_SNR: f64 = 3.0;
+
 pub struct Detector {
     coeff: f64,
     noise_coeffs: [f64; 5],
@@ -19,6 +22,7 @@ pub struct Detector {
     average: f64,
     floor: f64,
     noise_filter: bool,
+    off_level: f64,
     tone: bool,
 }
 
@@ -44,6 +48,7 @@ impl Detector {
             average: floor / 0.6,
             floor,
             noise_filter: false,
+            off_level: floor / NR_SNR,
             tone: false,
         }
     }
@@ -52,6 +57,7 @@ impl Detector {
         self.coeff = 2.0 * (2.0 * PI * frequency / self.sample_rate as f64).cos();
         self.noise_coeffs = Self::noise_coeffs(self.sample_rate, frequency);
         self.average = self.floor / 0.6;
+        self.off_level = self.floor / NR_SNR;
         self.tone = false;
     }
 
@@ -82,10 +88,17 @@ impl Detector {
                 level = level.max(measured);
                 rms = measured_rms;
             }
-            level > 1.12 * rms
+            // Squelch: the tone must stand well above the noise level that was
+            // measured at this frequency while no tone was present.
+            level > 1.12 * rms && magnitude > NR_SNR * self.off_level
         } else {
             true
         };
+        if !self.tone {
+            let rate = if magnitude > self.off_level { 200.0 } else { 50.0 };
+            self.off_level += (magnitude - self.off_level) / rate;
+            self.off_level = self.off_level.max(self.floor / NR_SNR);
+        }
         self.tone = magnitude > threshold && noise_filter_passes;
         (magnitude, self.tone)
     }
@@ -329,6 +342,9 @@ fn translate(code: &str) -> Option<char> {
         ("...-.-", '>'),
         (".-.-", '<'),
         ("...-.", '~'),
+        (".-.-.", '+'),
+        ("-...-", '='),
+        ("-....-", '-'),
     ];
     TABLE
         .iter()
@@ -349,6 +365,41 @@ mod tests {
         assert!(detector.process(&tone).1);
         detector.process(&[0; 64]);
         assert!(!detector.process(&[0; 64]).1);
+    }
+
+    #[test]
+    fn noise_filter_squelches_noise_but_keeps_tone() {
+        let mut seed = 12345u32;
+        let mut noise = move || -> i16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((seed >> 16) as f64 / 65536.0 - 0.5) * 6000.0) as i16
+        };
+        let count = |enabled: bool, noise: &mut dyn FnMut() -> i16| {
+            let mut detector = Detector::new(8000, 600.0, 0.001);
+            detector.set_noise_filter(enabled);
+            let mut on = 0;
+            let mut tone_on = 0;
+            for block in 0..2000 {
+                let samples: Vec<i16> = (0..32).map(|_| noise()).collect();
+                on += usize::from(detector.process(&samples).1);
+                let _ = block;
+            }
+            for block in 0..100 {
+                let samples: Vec<i16> = (0..32)
+                    .map(|i| {
+                        let t = (block * 32 + i) as f64 / 8000.0;
+                        (4000.0 * (2.0 * PI * 600.0 * t).sin()) as i16 + noise()
+                    })
+                    .collect();
+                tone_on += usize::from(detector.process(&samples).1);
+            }
+            (on, tone_on)
+        };
+        let (off_false, _) = count(false, &mut noise);
+        let (nr_false, nr_tone) = count(true, &mut noise);
+        eprintln!("false off={off_false} nr={nr_false} tone={nr_tone}");
+        assert!(nr_false * 4 <= off_false.max(4));
+        assert!(nr_tone > 60);
     }
 
     #[test]

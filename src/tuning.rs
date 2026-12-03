@@ -33,6 +33,7 @@ impl Drop for SignalGuard {
 #[derive(Default)]
 struct ArrowParser {
     state: u8,
+    number: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -43,6 +44,8 @@ pub enum Key {
     PreviousTransmission,
     NextTransmission,
     ToggleNoise,
+    /// Function key F1..F12, as 1..=12.
+    Macro(u8),
     Character(char),
     Backspace,
     Enter,
@@ -112,6 +115,28 @@ impl ArrowParser {
                     _ => None,
                 };
             }
+            (6, key @ b'P'..=b'S') => {
+                self.state = 0;
+                return Some(Key::Macro(key - b'P' + 1));
+            }
+            (2, digit @ (b'1' | b'2')) => {
+                self.state = 7;
+                self.number = u32::from(digit - b'0');
+            }
+            (7, digit @ b'0'..=b'9') => {
+                self.number = (self.number * 10 + u32::from(digit - b'0')).min(999);
+            }
+            (7, b'~') => {
+                self.state = 0;
+                return match self.number {
+                    11..=15 => Some(Key::Macro((self.number - 10) as u8)),
+                    17..=21 => Some(Key::Macro((self.number - 11) as u8)),
+                    23 | 24 => Some(Key::Macro((self.number - 12) as u8)),
+                    _ => None,
+                };
+            }
+            (7, 0x40..=0x7e) => self.state = 0,
+            (7, 0x20..=0x3f) => self.state = 5,
             (3 | 4, b'~') => {
                 let delta = if self.state == 3 { 10 } else { -10 };
                 self.state = 0;
@@ -283,6 +308,25 @@ impl Drop for Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_keys_map_to_macros() {
+        let parse = |bytes: &[u8]| {
+            let mut parser = ArrowParser::default();
+            bytes.iter().filter_map(|b| parser.feed(*b)).collect::<Vec<_>>()
+        };
+        assert_eq!(parse(b"\x1bOP"), [Key::Macro(1)]);
+        assert_eq!(parse(b"\x1bOS"), [Key::Macro(4)]);
+        assert_eq!(parse(b"\x1b[11~"), [Key::Macro(1)]);
+        assert_eq!(parse(b"\x1b[15~"), [Key::Macro(5)]);
+        assert_eq!(parse(b"\x1b[17~"), [Key::Macro(6)]);
+        assert_eq!(parse(b"\x1b[21~"), [Key::Macro(10)]);
+        assert_eq!(parse(b"\x1b[23~"), [Key::Macro(11)]);
+        assert_eq!(parse(b"\x1b[24~"), [Key::Macro(12)]);
+        assert_eq!(parse(b"\x1b[15;2~a"), [Key::Character('a')]);
+        assert_eq!(parse(b"\x1b[5~"), [Key::Tune(10)]);
+        assert_eq!(parse(b"\x1b[A"), [Key::PreviousTransmission]);
+    }
 
     #[test]
     fn screen_commands_are_separate_from_transmission() {

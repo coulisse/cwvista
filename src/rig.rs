@@ -15,15 +15,32 @@ impl Rig {
     }
 
     fn command(&self, command: &str, timeout: Duration) -> io::Result<Vec<String>> {
-        let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))?;
+        let operation = command.split_whitespace().next().unwrap_or(command);
+        let context = |action: &str, error: io::Error| {
+            let timeout = matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
+            let kind = if timeout { io::ErrorKind::TimedOut } else { error.kind() };
+            io::Error::new(
+                kind,
+                if timeout {
+                    format!(
+                        "rigctld {}: timeout {action} ({operation}); check the radio and its connection",
+                        self.address
+                    )
+                } else {
+                    format!("rigctld {}: {action} ({operation}): {error}", self.address)
+                },
+            )
+        };
+        let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(2))
+            .map_err(|error| context("connecting", error))?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        writeln!(stream, "+\\{command}")?;
+        writeln!(stream, "+\\{command}").map_err(|error| context("sending command", error))?;
         let mut reader = BufReader::new(stream);
         let mut lines = Vec::new();
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            if reader.read_line(&mut line).map_err(|error| context("waiting for response", error))? == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "risposta rigctld incompleta",
@@ -112,25 +129,19 @@ impl Rig {
             ));
         }
         let result = (|| {
-            for (prefix_space, chunk) in chunks(&text) {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "trasmissione interrotta",
-                    ));
-                }
-                self.command(&format!("send_morse {chunk}"), Duration::from_secs(3))?;
-                if prefix_space {
-                    on_character(' ')?;
-                }
-                for c in chunk.chars() {
-                    on_character(c)?;
-                }
-                // Allow the radio's keyer to finish even if PTT drops between elements.
-                let units = crate::transmit::duration_units(&chunk);
-                let wait =
-                    Duration::from_secs_f64(units as f64 * 1.2 / f64::from(speed) * 1.15 + 0.3);
-                let deadline = Instant::now() + wait;
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "trasmissione interrotta",
+                ));
+            }
+            // The whole message goes to the radio's keyer in one command.
+            self.command(&format!("send_morse {text}"), Duration::from_secs(3))?;
+            // Report each character when the keyer reaches it, staying responsive to stop.
+            let dot = 1.2 / f64::from(speed);
+            let started = Instant::now();
+            let wait_until = |units: u64| -> io::Result<()> {
+                let deadline = started + Duration::from_secs_f64(units as f64 * dot);
                 while Instant::now() < deadline {
                     if stop.load(Ordering::Relaxed) {
                         return Err(io::Error::new(
@@ -138,15 +149,27 @@ impl Rig {
                             "trasmissione interrotta",
                         ));
                     }
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(10));
                 }
-                self.command("wait_morse", Duration::from_secs(35))?;
-                if stop.load(Ordering::Relaxed) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "trasmissione interrotta",
-                    ));
+                Ok(())
+            };
+            let mut sent = String::new();
+            for c in text.chars() {
+                sent.push(c);
+                if c != ' ' {
+                    let end = crate::transmit::duration_units(&sent) - 7;
+                    let own = crate::transmit::duration_units(&c.to_string()) - 7;
+                    wait_until(end - own)?;
                 }
+                on_character(c)?;
+            }
+            wait_until(crate::transmit::duration_units(&text))?;
+            self.command("wait_morse", Duration::from_secs(35))?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "trasmissione interrotta",
+                ));
             }
             Ok(())
         })();
@@ -160,32 +183,6 @@ impl Rig {
         }
         Ok(())
     }
-}
-
-fn chunks(text: &str) -> Vec<(bool, String)> {
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut prefix_space = false;
-    for word in text.split_whitespace() {
-        for (index, part) in word.as_bytes().chunks(25).enumerate() {
-            let part = std::str::from_utf8(part).expect("normalized ASCII");
-            let space = index == 0 && (!current.is_empty() || !result.is_empty());
-            if !current.is_empty() && current.len() + usize::from(space) + part.len() > 25 {
-                result.push((prefix_space, std::mem::take(&mut current)));
-                prefix_space = space;
-            }
-            if !current.is_empty() && space {
-                current.push(' ');
-            } else if current.is_empty() && space && !result.is_empty() {
-                prefix_space = true;
-            }
-            current.push_str(part);
-        }
-    }
-    if !current.is_empty() {
-        result.push((prefix_space, current));
-    }
-    result
 }
 
 #[cfg(test)]
@@ -218,6 +215,27 @@ mod tests {
         assert_eq!(rig.frequency().unwrap(), 14074000);
         assert_eq!(rig.value("get_func FBKIN", "Func Status:").unwrap(), "1");
         assert_eq!(rig.value("get_level KEYSPD", "Level Value:").unwrap(), "25");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reports_rigctld_response_timeout_with_context() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rig = Rig::new(listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert_eq!(request, "+\\get_freq\n");
+            thread::sleep(Duration::from_millis(150));
+        });
+        let error = rig.command("get_freq", Duration::from_millis(30)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let message = error.to_string();
+        assert!(message.contains(&rig.address.to_string()));
+        assert!(message.contains("timeout waiting for response (get_freq)"));
+        assert!(message.contains("check the radio"));
         worker.join().unwrap();
     }
 
@@ -263,6 +281,29 @@ mod tests {
     }
 
     #[test]
+    fn long_message_is_sent_in_a_single_command() {
+        let text = "E E E E E E E E E E E E E E E E E E E E";
+        let (rig, worker) = server(vec![
+            ("get_mode", "get_mode:\nMode: CW\nPassband: 500\nRPRT 0\n"),
+            ("get_func FBKIN", "get_func: FBKIN\n1\nRPRT 0\n"),
+            ("get_level KEYSPD", "get_level: KEYSPD\n100\nRPRT 0\n"),
+            (
+                Box::leak(format!("send_morse {text}").into_boxed_str()),
+                "send_morse:\nRPRT 0\n",
+            ),
+            ("wait_morse", "wait_morse:\nRPRT 0\n"),
+        ]);
+        let mut output = String::new();
+        rig.transmit(text, &AtomicBool::new(false), |c| {
+            output.push(c);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(output, text);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn sends_and_waits_for_cw_completion() {
         let (rig, worker) = server(vec![
             ("get_mode", "get_mode:\nMode: CW\nPassband: 500\nRPRT 0\n"),
@@ -278,14 +319,5 @@ mod tests {
         }).unwrap();
         assert_eq!(output, "E");
         worker.join().unwrap();
-    }
-
-    #[test]
-    fn chunk_boundaries_preserve_text() {
-        let text = "CQ LONGWORDWITHMORETHANTWENTYFIVECHARACTERS DE TEST";
-        let parts = chunks(text);
-        assert!(parts.iter().all(|(_, part)| part.len() <= 25));
-        let rebuilt = parts.iter().map(|(space, part)| format!("{}{}", if *space { " " } else { "" }, part)).collect::<String>();
-        assert_eq!(rebuilt, text);
     }
 }

@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Jobs waiting for Ollama beyond which new text skips correction.
+const MAX_PENDING_JOBS: usize = 8;
+
 const HELP: &str = "\
 cwvista - decodifica Morse da audio continuo
 
@@ -77,6 +80,10 @@ struct Config {
     ollama_prompt: PathBuf,
     ollama_debug: Option<PathBuf>,
     rigctld: Option<SocketAddr>,
+    /// Transmit macros: keys `f1`..`f12`, text may contain `{MYCALL}`.
+    macros: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    macro_texts: [Option<String>; 12],
 }
 
 impl Default for Config {
@@ -98,8 +105,43 @@ impl Default for Config {
             ollama_prompt: PathBuf::from("ollama-prompt.md"),
             ollama_debug: None,
             rigctld: None,
+            macros: Default::default(),
+            macro_texts: Default::default(),
         }
     }
+}
+
+/// Validate `[macros]` and expand `{MYCALL}`; returns the texts indexed by F1..F12.
+fn build_macros(
+    macros: &std::collections::BTreeMap<String, String>,
+    mycallsign: Option<&str>,
+) -> Result<[Option<String>; 12], String> {
+    let mut texts: [Option<String>; 12] = Default::default();
+    for (key, text) in macros {
+        let number = key
+            .to_ascii_lowercase()
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=12).contains(n))
+            .ok_or_else(|| format!("macro '{key}': usare f1..f12"))?;
+        if texts[number - 1].is_some() {
+            return Err(format!("macro '{key}' duplicata"));
+        }
+        let expanded = if text.to_ascii_uppercase().contains("{MYCALL}") {
+            let callsign = mycallsign
+                .ok_or_else(|| format!("macro '{key}': {{MYCALL}} richiede mycallsign"))?;
+            text.replace("{MYCALL}", callsign).replace("{mycall}", callsign)
+        } else {
+            text.clone()
+        };
+        let normalized = transmit::normalize(&expanded)
+            .map_err(|error| format!("macro '{key}': {error}"))?;
+        if normalized.len() > 512 {
+            return Err(format!("macro '{key}': massimo 512 caratteri"));
+        }
+        texts[number - 1] = Some(normalized);
+    }
+    Ok(texts)
 }
 
 fn normalize_mycallsign(callsign: &mut String) -> Result<(), String> {
@@ -216,6 +258,7 @@ fn parse_args() -> Result<Option<Config>, String> {
     if let Some(callsign) = &mut config.mycallsign {
         normalize_mycallsign(callsign)?;
     }
+    config.macro_texts = build_macros(&config.macros, config.mycallsign.as_deref())?;
     if config.ollama_model.is_empty() || config.ollama_port == 0 {
         return Err("modello o porta Ollama non validi".into());
     }
@@ -229,7 +272,7 @@ enum OutputEvent {
     Received(Decoded),
     Pause,
     Boundary(mpsc::Sender<()>),
-    TransmitStart,
+    TransmitStart(String),
     Transmitted(char),
     TransmitEnd,
 }
@@ -270,6 +313,11 @@ struct Transmission {
     stop: Arc<AtomicBool>,
 }
 
+/// Words that normally close a transmission: K, KN, AR (+) and SK (>).
+fn ends_over(word: &str) -> bool {
+    matches!(word, "K" | "(" | "+" | ">")
+}
+
 fn decode_audio(
     mut input: impl Read,
     config: &Config,
@@ -288,6 +336,7 @@ fn decode_audio(
     let mut samples_read = 0u64;
     let mut last_tone_sample = 0u64;
     let mut received_since_pause = false;
+    let mut word = String::new();
     let mut current_frequency = config.frequency;
     let mut transmitter: Option<thread::JoinHandle<io::Result<()>>> = None;
     'audio: loop {
@@ -367,7 +416,7 @@ fn decode_audio(
                         }
                     }
                     events
-                        .send(OutputEvent::TransmitStart)
+                        .send(OutputEvent::TransmitStart(text.clone()))
                         .map_err(|_| io::Error::other("thread output terminato"))?;
                     let mut on_character = |c| {
                         events
@@ -412,9 +461,21 @@ fn decode_audio(
         }
         for item in decoder.update(tone, samples_read as f64 / config.rate as f64) {
             received_since_pause = true;
+            let end_of_over = item.character == ' ' && ends_over(&word);
+            if item.character == ' ' {
+                word.clear();
+            } else {
+                word.push(item.character);
+            }
             decoded
                 .send(OutputEvent::Received(item))
                 .map_err(|_| io::Error::other("thread output terminato"))?;
+            if end_of_over {
+                decoded
+                    .send(OutputEvent::Pause)
+                    .map_err(|_| io::Error::other("thread output terminato"))?;
+                received_since_pause = false;
+            }
         }
         if !tone
             && received_since_pause
@@ -606,7 +667,7 @@ fn transmit_event(event: OutputEvent, display: &Option<DisplayHandle>) -> io::Re
         .lock()
         .map_err(|_| io::Error::other("blocco output danneggiato"))?;
     match event {
-        OutputEvent::TransmitStart => display.transmit_start(),
+        OutputEvent::TransmitStart(message) => display.transmit_start(&message),
         OutputEvent::Transmitted(character) => display.transmitted(character),
         OutputEvent::TransmitEnd => display.transmit_end(),
         _ => unreachable!(),
@@ -614,11 +675,12 @@ fn transmit_event(event: OutputEvent, display: &Option<DisplayHandle>) -> io::Re
 }
 
 fn submit(
-    jobs: &SyncSender<Job>,
+    jobs: &mpsc::Sender<Job>,
     text: &mut String,
     start: &mut u64,
     previous: &mut String,
     flush: bool,
+    bypass: bool,
     display: &Option<DisplayHandle>,
 ) -> io::Result<bool> {
     let Some((window_chars, commit_chars)) = window_bounds(text, flush) else {
@@ -649,11 +711,11 @@ fn submit(
         text: format!("{context}{window}"),
         context_chars: context.chars().count(),
         commit_chars,
+        bypass: bypass && is_request,
     };
-    jobs.try_send(job).map_err(|error| match error {
-        TrySendError::Full(_) => io::Error::other("Ollama troppo lento: coda correzioni piena"),
-        TrySendError::Disconnected(_) => io::Error::other("thread Ollama terminato"),
-    })?;
+    let is_request = is_request && !bypass;
+    jobs.send(job)
+        .map_err(|_| io::Error::other("thread Ollama terminato"))?;
     if is_request {
         if let Some(display) = display {
             display
@@ -747,7 +809,7 @@ fn correcting_output(
     log_status: bool,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let (jobs, job_rx) = mpsc::sync_channel::<Job>(8);
+    let (jobs, job_rx) = mpsc::channel::<Job>();
     let (reply_tx, replies) = mpsc::channel::<io::Result<Reply>>();
     let worker_display = display.clone();
     let worker = thread::spawn(move || {
@@ -757,7 +819,20 @@ fn correcting_output(
             return;
         }
         for job in job_rx {
-            let is_request = !job.text.trim().is_empty();
+            let is_request = !job.text.trim().is_empty() && !job.is_noise_only() && !job.bypass;
+            if job.bypass {
+                // Overloaded: red dot, keep the original text, do not fail.
+                status.phase = Phase::Error;
+                if let Err(error) = report_ollama_status(
+                    status,
+                    &worker_display,
+                    log_status,
+                    Some("Ollama troppo lento: correzione saltata"),
+                ) {
+                    let _ = reply_tx.send(Err(error));
+                    break;
+                }
+            }
             if is_request {
                 status.phase = Phase::Working;
                 if let Err(error) = report_ollama_status(status, &worker_display, log_status, None) {
@@ -830,35 +905,24 @@ fn correcting_output(
                     &mut start,
                     &mut previous,
                     false,
+                    pending >= MAX_PENDING_JOBS,
                     &display,
                 )? {
                     pending += 1;
                 }
             }
             Ok(OutputEvent::Boundary(ack)) => {
+                // Transmission must not wait for the model: replies are applied
+                // later by source position, so the screen order stays correct.
                 pending += usize::from(submit(
                     &jobs,
                     &mut buffer,
                     &mut start,
                     &mut previous,
                     true,
+                    pending >= MAX_PENDING_JOBS,
                     &display,
                 )?);
-                while pending > 0 {
-                    if stop.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    match replies.recv_timeout(Duration::from_millis(100)) {
-                        Ok(reply) => {
-                            apply_reply(reply?, &display)?;
-                            pending -= 1;
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            return Err(io::Error::other("thread Ollama terminato"))
-                        }
-                    }
-                }
                 previous.clear();
                 ack.send(())
                     .map_err(|_| io::Error::other("thread trasmissione terminato"))?;
@@ -870,6 +934,7 @@ fn correcting_output(
                     &mut start,
                     &mut previous,
                     true,
+                    pending >= MAX_PENDING_JOBS,
                     &display,
                 )?);
                 if let Some(display) = &display {
@@ -888,6 +953,7 @@ fn correcting_output(
                         &mut start,
                         &mut previous,
                         true,
+                        pending >= MAX_PENDING_JOBS,
                         &display,
                     )?);
                 }
@@ -899,6 +965,7 @@ fn correcting_output(
                     &mut start,
                     &mut previous,
                     true,
+                    pending >= MAX_PENDING_JOBS,
                     &display,
                 )?);
                 break;
@@ -927,14 +994,35 @@ fn correcting_output(
     Ok(())
 }
 
+fn ollama_installed() -> bool {
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join("ollama")).is_ok_and(|meta| meta.is_file())
+        })
+    })
+}
+
+/// Verifica il modello senza avviare nulla; l'errore spiega perche l'AI non e disponibile.
+fn check_ollama(corrector: &mut Corrector) -> Result<(), String> {
+    match corrector.verify_model() {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error.to_string()),
+        Err(error) if !ollama_installed() => Err(format!(
+            "Ollama non risulta installato (comando 'ollama' assente dal PATH): {error}"
+        )),
+        Err(error) => Err(format!(
+            "Ollama non e in esecuzione (avvialo con 'ollama serve'): {error}"
+        )),
+    }
+}
+
 fn run(config: Config) -> io::Result<()> {
     let rig = config.rigctld.map(rig::Rig::new);
     let radio_frequency = rig.as_ref().map(rig::Rig::frequency).transpose()?;
     let status = config.status;
-    let ollama = config.ollama;
     let model = config.ollama_model.clone();
     let port = config.ollama_port;
-    let prompt = if ollama {
+    let prompt = if config.ollama {
         let prompt = std::fs::read_to_string(&config.ollama_prompt).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -976,11 +1064,17 @@ fn run(config: Config) -> io::Result<()> {
         .transpose()?;
     let corrector = if let Some(prompt) = prompt {
         let mut corrector = Corrector::new(port, model, prompt, debug_log);
-        corrector.verify_model()?;
-        Some(corrector)
+        match check_ollama(&mut corrector) {
+            Ok(()) => Some(corrector),
+            Err(message) => {
+                eprintln!("cwvista: {message}; correzione AI disattivata, si prosegue senza");
+                None
+            }
+        }
     } else {
         None
     };
+    let ollama = corrector.is_some();
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<OutputEvent>(128);
     let (level_tx, level_rx) = mpsc::sync_channel::<(f64, bool)>(32);
     let wpm = Arc::new(AtomicU32::new(config.wpm.round() as u32));
@@ -1127,6 +1221,7 @@ fn run(config: Config) -> io::Result<()> {
         let busy = Arc::clone(&transmit_busy);
         let transmit_tx = transmit_tx.clone();
         let max_frequency = config.rate as f64 / 4.0;
+        let macros = config.macro_texts.clone();
         thread::spawn(move || -> io::Result<()> {
             let result = (|| {
                 let mut input = String::new();
@@ -1211,6 +1306,25 @@ fn run(config: Config) -> io::Result<()> {
                                     None
                                 } else {
                                     Some("Massimo 512 caratteri".into())
+                                };
+                                if let Some(display) = &display {
+                                    display
+                                        .lock()
+                                        .map_err(|_| io::Error::other("blocco output danneggiato"))?
+                                        .input(&input, cursor, error)?;
+                                }
+                            }
+                            tuning::Key::Macro(number) => {
+                                let error = match &macros[usize::from(number) - 1] {
+                                    None => Some(format!("Macro F{number} non definita")),
+                                    Some(text) if input.len() + text.len() > 512 => {
+                                        Some("Massimo 512 caratteri".into())
+                                    }
+                                    Some(text) => {
+                                        input.insert_str(cursor, text);
+                                        cursor += text.len();
+                                        None
+                                    }
                                 };
                                 if let Some(display) = &display {
                                     display
@@ -1553,7 +1667,40 @@ rigctld = "127.0.0.1:4532"
             ollama_prompt: PathBuf::new(),
             ollama_debug: None,
             rigctld: None,
+            macros: Default::default(),
+            macro_texts: Default::default(),
         }
+    }
+
+    #[test]
+    fn macros_expand_mycallsign_and_validate_keys() {
+        let map = |items: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let texts = build_macros(
+            &map(&[("f1", "cq cq de {MYCALL} {MYCALL} k"), ("F12", "73 de {mycall} sk")]),
+            Some("IZ1ABC"),
+        )
+        .unwrap();
+        assert_eq!(texts[0].as_deref(), Some("CQ CQ DE IZ1ABC IZ1ABC K"));
+        assert_eq!(texts[11].as_deref(), Some("73 DE IZ1ABC SK"));
+        assert!(texts[1].is_none());
+        assert!(build_macros(&map(&[("f1", "{MYCALL}")]), None).is_err());
+        assert!(build_macros(&map(&[("f13", "CQ")]), None).is_err());
+        assert!(build_macros(&map(&[("f0", "CQ")]), None).is_err());
+        assert!(build_macros(&map(&[("x1", "CQ")]), None).is_err());
+        assert!(build_macros(&map(&[("f2", "CQ \u{e8}")]), None).is_err());
+        assert!(build_macros(&map(&[("f1", "A"), ("F1", "B")]), None).is_err());
+    }
+
+    #[test]
+    fn macros_load_from_the_toml_config() {
+        let config: Config = toml::from_str(
+            "mycallsign = \"IZ1ABC\"\n[macros]\nf1 = \"CQ DE {MYCALL} K\"\n",
+        )
+        .unwrap();
+        let texts = build_macros(&config.macros, config.mycallsign.as_deref()).unwrap();
+        assert_eq!(texts[0].as_deref(), Some("CQ DE IZ1ABC K"));
     }
 
     #[test]
@@ -1561,13 +1708,13 @@ rigctld = "127.0.0.1:4532"
         let mut buffer = String::new();
         let mut start = 0;
         let mut previous = String::new();
-        let (jobs, receiver) = mpsc::sync_channel(10);
+        let (jobs, receiver) = mpsc::channel();
         let text = "CQ CQ DE S9A TEST CQ CQ DE S59A TEST CQ CQ DE S59A TEST";
         for character in text.chars() {
             buffer.push(character);
-            while submit(&jobs, &mut buffer, &mut start, &mut previous, false, &None).unwrap() {}
+            while submit(&jobs, &mut buffer, &mut start, &mut previous, false, false, &None).unwrap() {}
         }
-        submit(&jobs, &mut buffer, &mut start, &mut previous, true, &None).unwrap();
+        submit(&jobs, &mut buffer, &mut start, &mut previous, true, false, &None).unwrap();
         drop(jobs);
         let jobs: Vec<Job> = receiver.iter().collect();
         assert!(jobs.len() >= 2);
@@ -1674,6 +1821,57 @@ rigctld = "127.0.0.1:4532"
             })
             .collect();
         assert_eq!(events, "E E| E|");
+    }
+
+    #[test]
+    fn end_of_over_words_start_a_new_line() {
+        let config = config(20.0);
+        let mut audio = Vec::new();
+        let mut segment = |tone: bool, milliseconds: usize| {
+            let count = config.rate as usize * milliseconds / 1000;
+            for _ in 0..count {
+                let sample = if tone {
+                    (12000.0 * (2.0 * PI * 600.0 * (audio.len() / 2) as f64
+                        / f64::from(config.rate))
+                    .sin()) as i16
+                } else {
+                    0
+                };
+                audio.extend_from_slice(&sample.to_le_bytes());
+            }
+        };
+        // "E K E": K is -.-  (dot 60 ms, 20 WPM)
+        segment(true, 60);
+        segment(false, 420);
+        for (tone, ms) in [(true, 180), (false, 60), (true, 60), (false, 60), (true, 180)] {
+            segment(tone, ms);
+        }
+        segment(false, 420);
+        segment(true, 60);
+        segment(false, 300);
+        let frequency = AtomicU64::new(config.frequency.to_bits());
+        let (decoded_tx, decoded_rx) = mpsc::sync_channel(128);
+        let (levels_tx, _levels_rx) = mpsc::sync_channel(10);
+        decode_audio(
+            io::Cursor::new(audio),
+            &config,
+            &decoded_tx,
+            &levels_tx,
+            &AtomicBool::new(false),
+            (&frequency, &AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        drop(decoded_tx);
+        let events: String = decoded_rx
+            .iter()
+            .map(|event| match event {
+                OutputEvent::Received(item) => item.character,
+                OutputEvent::Pause => '|',
+                _ => panic!("evento inatteso"),
+            })
+            .collect();
+        assert_eq!(events, "E K |E");
     }
 
     #[test]

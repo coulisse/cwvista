@@ -32,6 +32,8 @@ pub struct Job {
     pub text: String,
     pub context_chars: usize,
     pub commit_chars: usize,
+    /// Queue overloaded: return the text unchanged without asking the model.
+    pub bypass: bool,
 }
 
 pub struct Reply {
@@ -48,6 +50,15 @@ pub enum ResponseWarning {
 }
 
 impl Job {
+    /// True when the new text holds only static-like letters (the short Morse ones: E I S H T A N M D), `?`
+    /// and spaces: the model would just invent words, so it is not asked.
+    pub fn is_noise_only(&self) -> bool {
+        self.text
+            .chars()
+            .skip(self.context_chars)
+            .all(|c| c.is_whitespace() || matches!(c.to_ascii_uppercase(), 'E' | 'I' | 'S' | 'H' | 'T' | 'A' | 'N' | 'M' | 'D' | '?'))
+    }
+
     fn original_reply(&self, warning: Option<ResponseWarning>) -> Reply {
         Reply {
             start: self.start,
@@ -159,7 +170,7 @@ impl Corrector {
     }
 
     fn correct_inner(&mut self, job: Job) -> io::Result<Reply> {
-        if job.text.trim().is_empty() {
+        if job.text.trim().is_empty() || job.bypass || job.is_noise_only() {
             return Ok(job.original_reply(None));
         }
         let mut body = json!({
@@ -327,6 +338,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn noise_only_jobs_are_not_sent_to_the_model() {
+        let job = |text: &str, context_chars| Job {
+            start: 0,
+            end: text.len() as u64,
+            text: text.into(),
+            context_chars,
+            commit_chars: text.chars().count() - context_chars,
+            bypass: false,
+        };
+        assert!(job("E I T ?S EE", 0).is_noise_only());
+        assert!(job("DTT ET TETT T", 0).is_noise_only());
+        assert!(!job("CQ DE IZ1ABC", 0).is_noise_only());
+        assert!(job("CQ DE E E", 6).is_noise_only());
+        assert!(!job("E E CQ", 0).is_noise_only());
+        assert!(!job("TTTTT CQ", 0).is_noise_only());
+        let mut corrector = Corrector::new(1, "m".into(), "p".into(), None);
+        let reply = corrector.correct(job("E I T", 0)).unwrap();
+        assert_eq!(reply.text, "E I T");
+        assert!(reply.warning.is_none());
+    }
+
+    #[test]
     fn debug_log_write_failure_is_reported() {
         let log = std::fs::OpenOptions::new()
             .write(true)
@@ -335,10 +368,11 @@ mod tests {
         let mut corrector = Corrector::new(1, "test".into(), "test".into(), Some(log));
         let job = Job {
             start: 0,
-            end: 1,
-            text: "E".into(),
+            end: 2,
+            text: "CQ".into(),
             context_chars: 0,
-            commit_chars: 1,
+            commit_chars: 2,
+            bypass: false,
         };
         assert!(corrector
             .correct(job)

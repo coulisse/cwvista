@@ -71,7 +71,10 @@ enum TextStyle {
     Normal,
     Pending,
     Changed,
+    /// Transmitted text.
     Transmitted,
+    /// The character being transmitted right now.
+    Sending,
 }
 
 pub fn shared_terminal() -> bool {
@@ -93,6 +96,8 @@ pub fn shared_terminal() -> bool {
 pub struct Display {
     text: VecDeque<(u64, char, TextStyle)>,
     next_source: u64,
+    tx_remaining: usize,
+    tx_active_back: Option<usize>,
     level: f64,
     level_updated_at: Option<Instant>,
     peak: f64,
@@ -129,6 +134,8 @@ impl Display {
         Self {
             text: VecDeque::new(),
             next_source: 0,
+            tx_remaining: 0,
+            tx_active_back: None,
             level: 0.0,
             level_updated_at: None,
             peak: 0.0,
@@ -199,25 +206,65 @@ impl Display {
         }
     }
 
-    pub fn transmit_start(&mut self) -> io::Result<()> {
+    /// Show the whole message at once; `transmitted` then highlights each character.
+    pub fn transmit_start(&mut self, message: &str) -> io::Result<()> {
         self.transmitting = true;
         self.receiving_tone = false;
         if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
             self.push_transmitted('\n');
         }
+        for character in message.chars() {
+            self.push_transmitted(character);
+        }
+        self.tx_remaining = message.chars().count();
         self.draw()
     }
 
+    /// The next character of the message is now being sent.
     pub fn transmitted(&mut self, character: char) -> io::Result<()> {
-        self.push_transmitted(character);
+        if self.tx_remaining == 0 {
+            self.push_transmitted(character);
+        } else {
+            // Spaces do not move the highlight: the last letter stays bold
+            // until the next letter starts.
+            if character != ' ' {
+                self.clear_sending();
+                let index = self.text.len().saturating_sub(self.tx_remaining);
+                if let Some(entry) = self.text.get_mut(index) {
+                    entry.2 = TextStyle::Sending;
+                }
+                self.tx_active_back = Some(self.tx_remaining);
+            }
+            self.tx_remaining -= 1;
+        }
         self.word_complete = false;
         self.last_character = Some(Instant::now());
         self.update_callsigns();
         self.draw()
     }
 
+    fn clear_sending(&mut self) {
+        // Distances from the end stay valid when earlier received text is corrected.
+        if let Some(back) = self.tx_active_back.take() {
+            if let Some(index) = self.text.len().checked_sub(back) {
+                if let Some(entry) = self.text.get_mut(index) {
+                    if entry.2 == TextStyle::Sending {
+                        entry.2 = TextStyle::Transmitted;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn transmit_end(&mut self) -> io::Result<()> {
         self.transmitting = false;
+        self.tx_remaining = 0;
+        self.clear_sending();
+        for entry in &mut self.text {
+            if entry.2 == TextStyle::Sending {
+                entry.2 = TextStyle::Transmitted;
+            }
+        }
         if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
             self.push_transmitted('\n');
         }
@@ -286,7 +333,8 @@ impl Display {
         let mut active = Vec::new();
         let mut start = 0;
         let is_token = |entry: &(u64, char, TextStyle)| {
-            entry.2 != TextStyle::Transmitted && (entry.1.is_ascii_alphanumeric() || entry.1 == '/')
+            !matches!(entry.2, TextStyle::Transmitted | TextStyle::Sending)
+                && (entry.1.is_ascii_alphanumeric() || entry.1 == '/')
         };
         while start < text.len() {
             if !is_token(text[start]) {
@@ -813,6 +861,7 @@ impl Display {
                 "/REDRAW      Redraw the screen",
                 "/HELP        Show this help",
                 "//text       Transmit /text",
+                "F1..F12      Insert a macro (see [macros] in the config)",
             ].iter().take(height).enumerate() {
                 write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2 + index)?;
                 StatusLine::new(output, width).write(text, "\x1b[0;36m")?;
@@ -836,8 +885,7 @@ impl Display {
                 }
             }
             let start = *row_starts.front().unwrap_or(&0);
-            let mut current_style = TextStyle::Normal;
-            let mut current_green = false;
+            let mut current_code = "\x1b[0m";
             let mut column = 0;
             for (index, (_, character, style)) in self.text.iter().skip(start).enumerate() {
                 if *character == '\n' {
@@ -854,29 +902,26 @@ impl Display {
                     .get(start + index)
                     .copied()
                     .unwrap_or(false)
-                    && !matches!(*style, TextStyle::Pending | TextStyle::Transmitted);
-                if *style != current_style || green != current_green {
-                    write!(
-                        output,
-                        "{}",
-                        if green {
-                            "\x1b[1;92m"
-                        } else {
-                            match style {
-                                TextStyle::Normal => "\x1b[0m",
-                                TextStyle::Pending => "\x1b[1;93m",
-                                TextStyle::Changed => "\x1b[0;96m",
-                                TextStyle::Transmitted => "\x1b[0;95m",
-                            }
-                        }
-                    )?;
-                    current_style = *style;
-                    current_green = green;
+                    && !matches!(*style, TextStyle::Pending | TextStyle::Transmitted | TextStyle::Sending);
+                let code = if green {
+                    "\x1b[1;92m"
+                } else {
+                    match style {
+                        TextStyle::Normal => "\x1b[0m",
+                        TextStyle::Pending => "\x1b[1;93m",
+                        TextStyle::Changed => "\x1b[0;96m",
+                        TextStyle::Transmitted => "\x1b[0;95m",
+                        TextStyle::Sending => "\x1b[1;38;5;198m",
+                    }
+                };
+                if code != current_code {
+                    write!(output, "{code}")?;
+                    current_code = code;
                 }
                 write!(output, "{character}")?;
                 column += character.width().unwrap_or(0).max(1);
             }
-            if current_style != TextStyle::Normal || current_green {
+            if current_code != "\x1b[0m" {
                 write!(output, "\x1b[0m")?;
             }
         }
@@ -1228,6 +1273,44 @@ mod tests {
     }
 
     #[test]
+    fn last_letter_of_a_word_stays_bold_through_the_space() {
+        let mut display = Display::new(false, 600.0);
+        display.transmit_start("A B").unwrap();
+        let render = |display: &Display| {
+            let mut output = Vec::new();
+            display.render(&mut output, 80, 5).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        display.transmitted('A').unwrap();
+        display.transmitted(' ').unwrap();
+        let during = render(&display);
+        assert!(during.contains("\x1b[1;38;5;198mA\x1b[0;95m B"), "{during:?}");
+        display.transmitted('B').unwrap();
+        let after = render(&display);
+        assert!(after.contains("\x1b[0;95mA \x1b[1;38;5;198mB"), "{after:?}");
+    }
+
+    #[test]
+    fn whole_message_is_shown_and_only_the_current_character_is_bold() {
+        let mut display = Display::new(false, 600.0);
+        display.transmit_start("CQ DE").unwrap();
+        let render = |display: &Display| {
+            let mut output = Vec::new();
+            display.render(&mut output, 80, 5).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let before = render(&display);
+        assert!(before.contains("\x1b[0;95mCQ DE"), "{before:?}");
+        assert!(!before.contains("38;5;198"));
+        display.transmitted('C').unwrap();
+        display.transmitted('Q').unwrap();
+        let during = render(&display);
+        assert!(during.contains("\x1b[0;95mC\x1b[1;38;5;198mQ\x1b[0;95m DE"), "{during:?}");
+        display.transmit_end().unwrap();
+        assert!(!render(&display).contains("38;5;198"));
+    }
+
+    #[test]
     fn transmitted_text_preserves_source_ranges_and_its_colour() {
         let mut display = Display::new(true, 600.0);
         display.text.extend(
@@ -1240,6 +1323,9 @@ mod tests {
         display.push_transmitted('T');
         display.push_transmitted('X');
         display.push_transmitted(' ');
+        for entry in display.text.iter_mut().filter(|e| e.0 == u64::MAX) {
+            entry.2 = TextStyle::Transmitted;
+        }
         display.text.push_back((2, 'R', TextStyle::Normal));
         display.text.push_back((3, 'X', TextStyle::Normal));
         assert!(display.replace_text(0, 2, "OK"));
@@ -1310,7 +1396,7 @@ mod tests {
         display.enable_input();
         display.text.extend("RX".chars().map(|c| (0, c, TextStyle::Normal)));
 
-        display.transmit_start().unwrap();
+        display.transmit_start("TX").unwrap();
         display.transmitted('T').unwrap();
         display.transmitted('X').unwrap();
         display.transmit_end().unwrap();
