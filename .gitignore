@@ -2,3 +2,7 @@
 /ollama-debug.log
 /cwvista.toml
 *.log
+.serena/
+run.sh
+TODO.md
+cwvista.toml
