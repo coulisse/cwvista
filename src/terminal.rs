@@ -15,6 +15,41 @@ const RADIO_METER_WIDTH: usize = 10;
 const METER_FALL_DB_PER_SECOND: f64 = 30.0;
 const METER_FLOOR: f64 = 0.001;
 const PEAK_STYLE: &str = "\x1b[1;95;48;5;237m";
+
+/// Terminal styles (SGR sequences). Colors: cyan labels, green = good, pink = transmit.
+mod style {
+    /// Default text.
+    pub const RESET: &str = "\x1b[0m";
+    pub const BOLD: &str = "\x1b[1m";
+    pub const DIM: &str = "\x1b[2m";
+    pub const LABEL: &str = "\x1b[0;36m";
+    /// Good state: callsigns, S-meter, NR on, AI working.
+    pub const OK: &str = "\x1b[1;92m";
+    /// TX title, prompt and indicator.
+    pub const TRANSMIT: &str = "\x1b[1;95m";
+    pub const ACCENT: &str = "\x1b[1;36m";
+    /// Errors and the red AI dot.
+    pub const ERROR: &str = "\x1b[1;91m";
+    pub const ERROR_TEXT: &str = "\x1b[0;91m";
+    pub const MUTED: &str = "\x1b[90m";
+    pub const OWN_CALLSIGN: &str = "\x1b[1;96m";
+    pub const HINT: &str = "\x1b[3;2m";
+    pub const RULE: &str = "\x1b[2;36m";
+    /// Text waiting for AI correction.
+    pub const PENDING: &str = "\x1b[1;93m";
+    /// Text corrected by the AI.
+    pub const CHANGED: &str = "\x1b[0;96m";
+    /// Text already sent.
+    pub const TRANSMITTED: &str = "\x1b[0;95m";
+    /// Character being sent right now.
+    pub const SENDING: &str = "\x1b[1;38;5;198m";
+    pub const BORDER: &str = "\x1b[0;35m";
+    pub const METER_EMPTY: &str = "\x1b[48;5;237m";
+    pub const METER_HIGH: &str = "\x1b[1;31;48;5;237m";
+    pub const METER_MID: &str = "\x1b[1;33;48;5;237m";
+    pub const METER_LOW: &str = "\x1b[1;32;48;5;237m";
+}
+
 const CALLSIGN_ROWS: usize = 3;
 pub const SIGNAL_INTERVAL: Duration = Duration::from_millis(100);
 const SIGNAL_SAMPLES: usize = 64;
@@ -696,24 +731,24 @@ impl Display {
                 write_ai_indicator(&mut line, status.phase)?;
             }
             if graph_rows == 0 {
-                line.write("  ", "\x1b[0m")?;
+                line.write("  ", style::RESET)?;
                 write_meter(&mut line, self.level, self.peak)?;
             }
         } else {
             let mut status = StatusLine::new(output, status_limit);
             if let Some(callsign) = &self.mycallsign {
-                status.write(callsign, "\x1b[1;96m")?;
-                status.write("  ", "\x1b[2m")?;
+                status.write(callsign, style::OWN_CALLSIGN)?;
+                status.write("  ", style::DIM)?;
             }
             if let Some(frequency) = self.radio_frequency {
-                status.write("RF ", "\x1b[0;36m")?;
+                status.write("RF ", style::LABEL)?;
                 status.write(
                     &frequency.map(format_radio_frequency).unwrap_or_else(|| "?".into()),
-                    "\x1b[1m",
+                    style::BOLD,
                 )?;
-                status.write("  ", "\x1b[2m")?;
-                status.write("S. ", "\x1b[0;36m")?;
-                status.write(&format_radio_strength(self.radio_strength), "\x1b[1;92m")?;
+                status.write("  ", style::DIM)?;
+                status.write("S. ", style::LABEL)?;
+                status.write(&format_radio_strength(self.radio_strength), style::OK)?;
                 let tail = format!(
                     "  Tone {} Hz  NR OFF  WPM {}",
                     self.frequency, self.wpm,
@@ -726,41 +761,41 @@ impl Display {
                     0
                 };
                 if status.remaining >= 1 + RADIO_METER_WIDTH + tail_width + audio_width {
-                    status.write(" ", "\x1b[2m")?;
-                    status.write(&radio_meter(self.radio_strength), "\x1b[1;92m")?;
+                    status.write(" ", style::DIM)?;
+                    status.write(&radio_meter(self.radio_strength), style::OK)?;
                 }
-                status.write("  ", "\x1b[2m")?;
+                status.write("  ", style::DIM)?;
             }
             status.write(
                 if self.radio_frequency.is_some() { "Tone " } else { "Freq " },
-                "\x1b[0;36m",
+                style::LABEL,
             )?;
-            status.write(&format!("{} Hz", self.frequency), "\x1b[1m")?;
-            status.write("  ", "\x1b[2m")?;
-            status.write("NR ", "\x1b[0;36m")?;
+            status.write(&format!("{} Hz", self.frequency), style::BOLD)?;
+            status.write("  ", style::DIM)?;
+            status.write("NR ", style::LABEL)?;
             status.write(
                 if self.noise_filter { "ON" } else { "OFF" },
                 if self.noise_filter {
-                    "\x1b[1;92m"
+                    style::OK
                 } else {
-                    "\x1b[0m"
+                    style::RESET
                 },
             )?;
             if self.noise_filter {
-                status.write(" ", "\x1b[2m")?;
+                status.write(" ", style::DIM)?;
             }
-            status.write("  ", "\x1b[2m")?;
-            status.write("WPM ", "\x1b[0;36m")?;
-            status.write(&self.wpm.to_string(), "\x1b[1m")?;
+            status.write("  ", style::DIM)?;
+            status.write("WPM ", style::LABEL)?;
+            status.write(&self.wpm.to_string(), style::BOLD)?;
             status.remaining += ai_width;
             if let Some(ollama) = ai {
                 write_ai_indicator(&mut status, ollama.phase)?;
             }
             if self.transmitting {
-                status.write("  TX", "\x1b[1;95m")?;
+                status.write("  TX", style::TRANSMIT)?;
             }
             if graph_rows == 0 {
-                status.write("  ", "\x1b[2m")?;
+                status.write("  ", style::DIM)?;
                 write_meter(&mut status, self.level, self.peak)?;
             }
         }
@@ -769,17 +804,17 @@ impl Display {
             let mut line = StatusLine::new(output, width);
             let graph_width = width.saturating_sub(8 + METER_WIDTH + 1).min(SIGNAL_SAMPLES);
             let graph = signal_graph(&self.signal_history, Instant::now(), graph_width);
-            line.write("AUDIO ", "\x1b[1;36m")?;
+            line.write("AUDIO ", style::ACCENT)?;
             line.write("● ", if self.transmitting {
-                "\x1b[1;91m"
+                style::ERROR
             } else if self.receiving_tone {
-                "\x1b[1;92m"
+                style::OK
             } else {
-                "\x1b[90m"
+                style::MUTED
             })?;
             write_meter(&mut line, self.level, self.peak)?;
-            line.write(" ", "\x1b[2m")?;
-            line.write(&graph, "\x1b[1;36m")?;
+            line.write(" ", style::DIM)?;
+            line.write(&graph, style::ACCENT)?;
         }
         let mut cache_lines = Vec::new();
         if self.recent_callsigns.is_empty() {
@@ -826,29 +861,29 @@ impl Display {
                     } else {
                         format!("CTY: {error}")
                     };
-                    line.write(&message, "\x1b[1;91m")?;
+                    line.write(&message, style::ERROR)?;
                     continue;
                 }
             }
             if let Some((name, info)) = entry {
                 if let Some(details) = info.strip_prefix(name) {
-                    line.write(name, "\x1b[1;92m")?;
-                    line.write(details, "\x1b[0m")?;
+                    line.write(name, style::OK)?;
+                    line.write(details, style::RESET)?;
                 } else {
-                    line.write(info, "\x1b[0m")?;
+                    line.write(info, style::RESET)?;
                 }
             } else if self.recent_callsigns.is_empty() {
                 let offset = usize::from(self.callsign_error.is_some());
                 if let Some(text) = index.checked_sub(offset).and_then(|i| cache_lines.get(i)) {
-                    line.write(text, "\x1b[3;2m")?;
+                    line.write(text, style::HINT)?;
                 }
             }
         }
         if separator_rows > 0 {
             write!(output, "\x1b[{};1H", graph_rows + info_rows + 2)?;
             let mut line = StatusLine::new(output, width);
-            line.write("─ RX / TX ", "\x1b[0;36m")?;
-            line.write(&"─".repeat(width.saturating_sub(10)), "\x1b[2;36m")?;
+            line.write("─ RX / TX ", style::LABEL)?;
+            line.write(&"─".repeat(width.saturating_sub(10)), style::RULE)?;
         }
         write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2)?;
 
@@ -865,7 +900,7 @@ impl Display {
                 "Esc          Stop the transmission in progress",
             ].iter().take(height).enumerate() {
                 write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2 + index)?;
-                StatusLine::new(output, width).write(text, "\x1b[0;36m")?;
+                StatusLine::new(output, width).write(text, style::LABEL)?;
             }
         } else {
             let mut row_starts = VecDeque::from([0]);
@@ -886,7 +921,7 @@ impl Display {
                 }
             }
             let start = *row_starts.front().unwrap_or(&0);
-            let mut current_code = "\x1b[0m";
+            let mut current_code = style::RESET;
             let mut column = 0;
             for (index, (_, character, style)) in self.text.iter().skip(start).enumerate() {
                 if *character == '\n' {
@@ -905,14 +940,14 @@ impl Display {
                     .unwrap_or(false)
                     && !matches!(*style, TextStyle::Pending | TextStyle::Transmitted | TextStyle::Sending);
                 let code = if green {
-                    "\x1b[1;92m"
+                    style::OK
                 } else {
                     match style {
-                        TextStyle::Normal => "\x1b[0m",
-                        TextStyle::Pending => "\x1b[1;93m",
-                        TextStyle::Changed => "\x1b[0;96m",
-                        TextStyle::Transmitted => "\x1b[0;95m",
-                        TextStyle::Sending => "\x1b[1;38;5;198m",
+                        TextStyle::Normal => style::RESET,
+                        TextStyle::Pending => style::PENDING,
+                        TextStyle::Changed => style::CHANGED,
+                        TextStyle::Transmitted => style::TRANSMITTED,
+                        TextStyle::Sending => style::SENDING,
                     }
                 };
                 if code != current_code {
@@ -922,8 +957,8 @@ impl Display {
                 write!(output, "{character}")?;
                 column += character.width().unwrap_or(0).max(1);
             }
-            if current_code != "\x1b[0m" {
-                write!(output, "\x1b[0m")?;
+            if current_code != style::RESET {
+                write!(output, "{}", style::RESET)?;
             }
         }
         if input_rows > 0 {
@@ -934,22 +969,22 @@ impl Display {
                 let action = "[ ENTER ↵ ]";
                 let title_width: usize = title.chars().map(|c| c.width().unwrap_or(0)).sum();
                 let action_width: usize = action.chars().map(|c| c.width().unwrap_or(0)).sum();
-                header.write(title, "\x1b[1;95m")?;
+                header.write(title, style::TRANSMIT)?;
                 header.write(
                     &"─".repeat(width.saturating_sub(title_width + action_width + 1)),
-                    "\x1b[0;35m",
+                    style::BORDER,
                 )?;
-                header.write(" ", "\x1b[0m")?;
-                header.write(action, "\x1b[1;36m")?;
+                header.write(" ", style::RESET)?;
+                header.write(action, style::ACCENT)?;
             }
             write!(output, "\x1b[{};1H", rows)?;
             let prompt = if input_rows == 2 { "╰─❯ " } else { "TX❯ " };
             let prompt_width: usize = prompt.chars().map(|c| c.width().unwrap_or(0)).sum();
             let mut line = StatusLine::new(output, width);
-            line.write(prompt, "\x1b[1;95m")?;
+            line.write(prompt, style::TRANSMIT)?;
             let available = width.saturating_sub(prompt_width);
             if let Some(error) = &self.input_error {
-                line.write(error, "\x1b[0;91m")?;
+                line.write(error, style::ERROR_TEXT)?;
             } else if let Some(input) = &self.input {
                 let cursor = self.input_cursor.min(input.len());
                 let skip = cursor.saturating_sub(available.saturating_sub(1));
@@ -996,11 +1031,11 @@ impl<'a, W: Write> StatusLine<'a, W> {
 }
 
 fn write_ai_indicator<W: Write>(status: &mut StatusLine<'_, W>, phase: Phase) -> io::Result<()> {
-    status.write(" AI ", "\x1b[2m")?;
+    status.write(" AI ", style::DIM)?;
     status.write("●", match phase {
-        Phase::Working => "\x1b[1;92m",
-        Phase::Waiting | Phase::Ready => "\x1b[90m",
-        Phase::Incomplete | Phase::Invalid | Phase::Error => "\x1b[1;91m",
+        Phase::Working => style::OK,
+        Phase::Waiting | Phase::Ready => style::MUTED,
+        Phase::Incomplete | Phase::Invalid | Phase::Error => style::ERROR,
     })
 }
 
@@ -1008,10 +1043,10 @@ fn write_meter<W: Write>(status: &mut StatusLine<'_, W>, level: f64, peak: f64) 
     for (index, cell) in level_meter(level, peak).chars().enumerate() {
         let (text, style) = match cell {
             '│' => ("┃", PEAK_STYLE),
-            '░' => (" ", "\x1b[48;5;237m"),
-            _ if index >= 14 => ("█", "\x1b[1;31;48;5;237m"),
-            _ if index >= 10 => ("█", "\x1b[1;33;48;5;237m"),
-            _ => ("█", "\x1b[1;32;48;5;237m"),
+            '░' => (" ", style::METER_EMPTY),
+            _ if index >= 14 => ("█", style::METER_HIGH),
+            _ if index >= 10 => ("█", style::METER_MID),
+            _ => ("█", style::METER_LOW),
         };
         status.write(text, style)?;
     }
