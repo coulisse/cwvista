@@ -10,6 +10,22 @@ pub struct Decoded {
 /// Minimum ratio between tone and average off-tone noise for the NR filter.
 const NR_SNR: f64 = 3.0;
 
+/// Where the received tone is relative to the target frequency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneOffset {
+    Centered,
+    /// The tone is above the target: raise the frequency.
+    Higher,
+    /// The tone is below the target: lower the frequency.
+    Lower,
+}
+
+/// The tone counts as centered when it is within this many Hz of the target.
+const CENTER_TOLERANCE_HZ: f64 = 25.0;
+/// Analysis window for the centering check: longer than the detection window,
+/// so that it can tell frequencies a few tens of Hz apart.
+const CENTER_WINDOW_MS: usize = 100;
+
 pub struct Detector {
     coeff: f64,
     noise_coeffs: [f64; 5],
@@ -18,6 +34,10 @@ pub struct Detector {
     window_sum: f64,
     noise_window: Vec<f64>,
     noise_window_sum: f64,
+    center_window: Vec<f64>,
+    center_window_sum: f64,
+    center_coeffs: [f64; 3],
+    offset: Option<ToneOffset>,
     history: VecDeque<f64>,
     average: f64,
     floor: f64,
@@ -36,6 +56,10 @@ impl Detector {
         let noise_window: Vec<_> = (0..noise_window_size)
             .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (noise_window_size - 1) as f64).cos())
             .collect();
+        let center_size = (sample_rate as usize * CENTER_WINDOW_MS) / 1000;
+        let center_window: Vec<_> = (0..center_size)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / (center_size - 1) as f64).cos())
+            .collect();
         Self {
             coeff: 2.0 * (2.0 * PI * frequency / sample_rate as f64).cos(),
             noise_coeffs: Self::noise_coeffs(sample_rate, frequency),
@@ -44,7 +68,14 @@ impl Detector {
             window,
             noise_window_sum: noise_window.iter().sum(),
             noise_window,
-            history: VecDeque::from(vec![0.0; window_size.max(noise_window_size)]),
+            center_window_sum: center_window.iter().sum(),
+            center_window,
+            center_coeffs: Self::center_coeffs(sample_rate, frequency),
+            offset: None,
+            history: VecDeque::from(vec![
+                0.0;
+                window_size.max(noise_window_size).max(center_size)
+            ]),
             average: floor / 0.6,
             floor,
             noise_filter: false,
@@ -56,6 +87,8 @@ impl Detector {
     pub fn set_frequency(&mut self, frequency: f64) {
         self.coeff = 2.0 * (2.0 * PI * frequency / self.sample_rate as f64).cos();
         self.noise_coeffs = Self::noise_coeffs(self.sample_rate, frequency);
+        self.center_coeffs = Self::center_coeffs(self.sample_rate, frequency);
+        self.offset = None;
         self.average = self.floor / 0.6;
         self.off_level = self.floor / NR_SNR;
         self.tone = false;
@@ -100,7 +133,39 @@ impl Detector {
             self.off_level = self.off_level.max(self.floor / NR_SNR);
         }
         self.tone = magnitude > threshold && noise_filter_passes;
+        self.offset = self.tone.then(|| self.tone_offset());
         (magnitude, self.tone)
+    }
+
+    /// Position of the tone relative to the target, `None` without a tone.
+    pub fn offset(&self) -> Option<ToneOffset> {
+        self.offset
+    }
+
+    /// The tone is centered when the target frequency carries more energy
+    /// than two frequencies at twice the tolerance on either side: a tone
+    /// exactly one tolerance away is equally strong at the target and at
+    /// that side.
+    fn tone_offset(&self) -> ToneOffset {
+        let level = |coeff: f64| {
+            self.measure(&self.center_window, self.center_window_sum, coeff).0
+        };
+        let [below, target, above] = self.center_coeffs;
+        let (target, below, above) = (level(target), level(below), level(above));
+        if target >= below && target >= above {
+            ToneOffset::Centered
+        } else if above > below {
+            ToneOffset::Higher
+        } else {
+            ToneOffset::Lower
+        }
+    }
+
+    fn center_coeffs(sample_rate: u32, frequency: f64) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            let frequency = frequency + (i as f64 - 1.0) * 2.0 * CENTER_TOLERANCE_HZ;
+            2.0 * (2.0 * PI * frequency / sample_rate as f64).cos()
+        })
     }
 
     fn noise_coeffs(sample_rate: u32, frequency: f64) -> [f64; 5] {
@@ -365,6 +430,56 @@ mod tests {
         assert!(detector.process(&tone).1);
         detector.process(&[0; 64]);
         assert!(!detector.process(&[0; 64]).1);
+    }
+
+    /// Feed a continuous tone in 4 ms blocks, like the real capture loop.
+    fn feed_tone(
+        detector: &mut Detector,
+        frequency: f64,
+        seconds: f64,
+    ) -> Option<ToneOffset> {
+        let total = (8000.0 * seconds) as usize;
+        let mut result = None;
+        for start in (0..total).step_by(32) {
+            let block: Vec<i16> = (start..start + 32)
+                .map(|i| (10000.0 * (2.0 * PI * frequency * i as f64 / 8000.0).sin()) as i16)
+                .collect();
+            detector.process(&block);
+            result = detector.offset();
+        }
+        result
+    }
+
+    #[test]
+    fn offset_tells_where_the_tone_is() {
+        use ToneOffset::*;
+        for (frequency, expected) in [
+            (600.0, Centered),
+            (612.0, Centered),
+            (588.0, Centered),
+            (640.0, Higher),
+            (660.0, Higher),
+            (560.0, Lower),
+            (540.0, Lower),
+        ] {
+            let mut detector = Detector::new(8000, 600.0, 0.01);
+            assert_eq!(
+                feed_tone(&mut detector, frequency, 0.4),
+                Some(expected),
+                "{frequency} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn offset_follows_frequency_changes_and_silence() {
+        let mut detector = Detector::new(8000, 684.0, 0.01);
+        assert_eq!(feed_tone(&mut detector, 684.0, 0.4), Some(ToneOffset::Centered));
+        detector.set_frequency(600.0);
+        assert_eq!(detector.offset(), None);
+        assert_eq!(feed_tone(&mut detector, 684.0, 0.4), Some(ToneOffset::Higher));
+        detector.process(&[0; 800]);
+        assert_eq!(detector.offset(), None);
     }
 
     #[test]

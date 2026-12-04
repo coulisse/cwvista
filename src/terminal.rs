@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::callsign::{self, Database};
 use crate::correction::{Phase, Status};
+use crate::decoder::ToneOffset;
 use crate::tuning::ScreenCommand;
 use unicode_width::UnicodeWidthChar;
 
@@ -30,6 +31,8 @@ mod style {
     pub const LABEL: &str = "\x1b[0;36m";
     /// Good state: callsigns, S-meter, NR on, AI working.
     pub const OK: &str = "\x1b[1;92m";
+    /// Tone present but off frequency.
+    pub const WARN: &str = "\x1b[1;93m";
     /// TX title, prompt and indicator.
     pub const TRANSMIT: &str = "\x1b[1;95m";
     pub const ACCENT: &str = "\x1b[1;36m";
@@ -149,6 +152,8 @@ pub struct Display {
     radio_frequency: Option<Option<u64>>,
     radio_strength: RadioStrength,
     receiving_tone: bool,
+    /// Where the received tone is relative to the target frequency.
+    tone_offset: Option<ToneOffset>,
     ollama: Option<Status>,
     noise_filter: bool,
     callsigns_enabled: bool,
@@ -187,6 +192,7 @@ impl Display {
             radio_frequency: None,
             radio_strength: RadioStrength::Unavailable,
             receiving_tone: false,
+            tone_offset: None,
             ollama: ollama.then(Status::new),
             noise_filter: false,
             callsigns_enabled: false,
@@ -367,13 +373,14 @@ impl Display {
             let graph_width = width.saturating_sub(8 + METER_WIDTH + 1).min(SIGNAL_SAMPLES);
             let graph = signal_graph(&self.signal_history, Instant::now(), graph_width);
             line.write("AUDIO ", style::ACCENT)?;
-            line.write("● ", if self.transmitting {
-                style::ERROR
-            } else if self.receiving_tone {
-                style::OK
-            } else {
-                style::MUTED
-            })?;
+            let (dot, color) = match self.tone_offset {
+                _ if self.transmitting => ("● ", style::ERROR),
+                _ if !self.receiving_tone => ("● ", style::MUTED),
+                Some(ToneOffset::Higher) => ("●↑", style::WARN),
+                Some(ToneOffset::Lower) => ("●↓", style::WARN),
+                _ => ("● ", style::OK),
+            };
+            line.write(dot, color)?;
             write_meter(&mut line, self.level, self.peak)?;
             line.write(" ", style::DIM)?;
             line.write(&graph, style::ACCENT)?;
@@ -1704,6 +1711,7 @@ mod tests {
         let mut display = Display::new(true, 600.0);
         display.set_radio_frequency(Some(28_049_100));
         display.receiving_tone = true;
+        display.tone_offset = Some(ToneOffset::Centered);
         display.update_ollama_status(Status { phase: Phase::Working });
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
@@ -1724,8 +1732,21 @@ mod tests {
         assert!(output.contains(" AI \x1b[0m\x1b[1;91m●"));
         assert!(!output.contains('\u{1f4a1}'));
 
+        display.receiving_tone = true;
+        display.tone_offset = Some(ToneOffset::Higher);
+        let mut output = Vec::new();
+        display.render(&mut output, 120, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("AUDIO \x1b[0m\x1b[1;93m●↑"));
+        display.tone_offset = Some(ToneOffset::Lower);
+        let mut output = Vec::new();
+        display.render(&mut output, 120, 8).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("AUDIO \x1b[0m\x1b[1;93m●↓"));
+
         display.transmitting = true;
         display.receiving_tone = true;
+        display.tone_offset = Some(ToneOffset::Centered);
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
         let output = String::from_utf8(output).unwrap();

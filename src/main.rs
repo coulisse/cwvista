@@ -12,6 +12,7 @@ mod transmit;
 mod tuning;
 
 use audio::{capture, SignalSampler, Transmission};
+use decoder::ToneOffset;
 use shutdown::Shutdown;
 use output::{
     check_ollama, correcting_output, lock_display, transmit_event, write_character, OutputEvent,
@@ -215,7 +216,7 @@ fn run_output(
 }
 
 fn run_meter(
-    level_rx: Receiver<(f64, bool)>,
+    level_rx: Receiver<(f64, bool, Option<ToneOffset>)>,
     display: Option<Arc<Mutex<terminal::Display>>>,
     meter_wpm: Arc<AtomicU32>,
     status: bool,
@@ -223,10 +224,15 @@ fn run_meter(
     let mut last_update = Instant::now() - Duration::from_secs(1);
     let mut window_peak = 0.0_f64;
     let mut tone_in_window = false;
+    let mut offset_in_window: Option<ToneOffset> = None;
     let mut signal = SignalSampler::new(Instant::now());
-    for (level, tone) in level_rx {
+    for (level, tone, offset) in level_rx {
         window_peak = window_peak.max(level);
         tone_in_window |= tone;
+        // A centered reading wins over an off-frequency one in the same window.
+        if offset_in_window != Some(ToneOffset::Centered) && offset.is_some() {
+            offset_in_window = offset;
+        }
         if display.is_some() {
             signal.record(Instant::now(), level);
         }
@@ -236,7 +242,12 @@ fn run_meter(
         {
             if let Some(display) = &display {
                 lock_display(display)?
-                    .level(level, window_peak, tone_in_window, &signal.samples)?;
+                    .level(
+                        level,
+                        window_peak,
+                        (tone_in_window, offset_in_window),
+                        &signal.samples,
+                    )?;
                 signal.samples.clear();
             } else {
                 let stderr = io::stderr();
@@ -251,6 +262,7 @@ fn run_meter(
             last_update = Instant::now();
             window_peak = 0.0;
             tone_in_window = false;
+            offset_in_window = None;
         }
     }
     Ok(())
@@ -263,7 +275,7 @@ fn run(config: Config) -> io::Result<()> {
     let corrector = build_corrector(&config)?;
     let ollama = corrector.is_some();
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<OutputEvent>(128);
-    let (level_tx, level_rx) = mpsc::sync_channel::<(f64, bool)>(32);
+    let (level_tx, level_rx) = mpsc::sync_channel::<(f64, bool, Option<ToneOffset>)>(32);
     let wpm = Arc::new(AtomicU32::new(config.wpm.round() as u32));
     let output_wpm = Arc::clone(&wpm);
     let interactive = !config.stdin && io::stdin().is_terminal() && terminal::shared_terminal();

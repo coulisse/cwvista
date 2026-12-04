@@ -1,7 +1,7 @@
 //! Audio capture and the decoding loop that turns samples into output events.
 
 use crate::config::Config;
-use crate::decoder::{Decoder, Detector};
+use crate::decoder::{Decoder, Detector, ToneOffset};
 use crate::output::{emit, OutputEvent};
 use crate::shutdown::Shutdown;
 use crate::{rig, terminal, transmit};
@@ -61,7 +61,7 @@ pub fn decode_audio(
     mut input: impl Read,
     config: &Config,
     decoded: &SyncSender<OutputEvent>,
-    levels: &SyncSender<(f64, bool)>,
+    levels: &SyncSender<(f64, bool, Option<ToneOffset>)>,
     stop: &Shutdown,
     controls: (&AtomicU64, &AtomicBool),
     transmission: Option<Transmission>,
@@ -212,7 +212,7 @@ pub fn decode_audio(
         if tone {
             last_tone_sample = samples_read;
         }
-        match levels.try_send((magnitude, tone)) {
+        match levels.try_send((magnitude, tone, detector.offset())) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
                 return Err(io::Error::other("thread livello terminato"))
@@ -303,7 +303,7 @@ impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
 pub fn capture(
     config: Config,
     decoded: SyncSender<OutputEvent>,
-    levels: SyncSender<(f64, bool)>,
+    levels: SyncSender<(f64, bool, Option<ToneOffset>)>,
     stop: Shutdown,
     frequency: Arc<AtomicU64>,
     noise_filter: Arc<AtomicBool>,

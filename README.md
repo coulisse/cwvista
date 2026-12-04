@@ -137,8 +137,10 @@ values are rejected. Relative paths are relative to the current directory.
 - **Level bar**: tone level from -60 to 0 dB, with a magenta peak marker. It
   also shows the frequency, filter and WPM.
 - **AUDIO graph**: recent tone level over about 6 seconds (hidden on small
-  terminals). Its dot is green when a tone is detected, red while transmitting
-  and gray otherwise.
+  terminals). Its dot is green when a tone is detected within 25 Hz of
+  `--frequency`, yellow with an arrow when a tone is detected but off frequency (`↑` raise
+  the frequency, `↓` lower it),
+  red while transmitting and gray otherwise.
 - **AI dot**: green during an Ollama request, red on error, gray when idle.
 
 ### Tuning tips

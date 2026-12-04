@@ -43,6 +43,7 @@ impl Display {
     pub fn transmit_start(&mut self, message: &str) -> io::Result<()> {
         self.transmitting = true;
         self.receiving_tone = false;
+        self.tone_offset = None;
         if self.text.back().is_some_and(|(_, c, _)| *c != '\n') {
             self.push_transmitted('\n');
         }

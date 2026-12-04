@@ -5,11 +5,12 @@ impl Display {
         &mut self,
         level: f64,
         window_peak: f64,
-        tone: bool,
+        (tone, offset): (bool, Option<ToneOffset>),
         samples: &[(Instant, f64)],
     ) -> io::Result<()> {
         self.update_level(level, window_peak, Instant::now());
         self.receiving_tone = tone && !self.transmitting;
+        self.tone_offset = offset.filter(|_| self.receiving_tone);
         self.update_signal_history(samples);
         if !self.word_complete
             && self
