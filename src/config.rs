@@ -1,47 +1,37 @@
 //! Command-line arguments and configuration file.
 
 use crate::{callsign, transmit};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::env;
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
 cwvista - decode Morse from continuous audio
 
-Usage: cwvista [options]
-  --config FILE         use a TOML file instead of all other options
-  --device NAME         ALSA device for arecord (default: default)
-  --output-device NAME  ALSA device for aplay (default: default)
-  --stdin               read raw PCM from stdin instead of arecord
-  --rate HZ             sample rate 8000..192000 Hz (default: 8000)
-  --frequency HZ        CW tone 100..rate/4 Hz (default: 600)
-  --threshold N         minimum threshold 0.0001..1 (default: 0.01)
-  --wpm N               initial speed 5..60 (default: 20)
-  --rigctld IP:PORT     enable Hamlib CAT through rigctld (CW and radio frequency)
-  --status              show frequency, filter, level and WPM
-  --callsigns           recognise callsigns and DXCC data with the CTY database
-  --mycallsign CALL     exclude your own callsign from the CTY list
-  --ollama              correct the text with a local Ollama
-  --ollama-model M      Ollama model (default: qwen2.5:0.5b)
-  --ollama-port N       local Ollama port 1..65535 (default: 11434)
-  --ollama-prompt FILE  system prompt (default: ./ollama-prompt.md)
-  --ollama-debug FILE   log requests and responses; requires --ollama
-  -h, --help            show this help
+Usage: cwvista [--config FILE]
+       cwvista --help
+
+  --config FILE  read the settings from this TOML file
+  -h, --help     show this help
+
+Without arguments the settings come from ~/.config/cwvista/cwvista.toml
+(or $XDG_CONFIG_HOME/cwvista/cwvista.toml). If the file is missing or has no
+callsign, a settings screen opens first; type /settings later to edit it.
+Every setting lives in that file; see the README for the list of keys.
 
 Audio: mono, signed 16-bit little-endian PCM. Decoded text goes to stdout.
-While capturing interactively: type and press Enter to transmit CW;
-Page Up/Down +/-10 Hz, left/right arrows move the cursor, up/down browse the TX history;
-Ctrl+N toggles NR.
-Type /HELP in the TX field for the on-screen commands; // sends a leading /.
-Audio transmission uses the last received WPM, or --wpm before any reception;
-with --rigctld it uses the keyer and the speed set on the radio.
---callsigns needs an Internet connection and a terminal shared by stdout and stderr.
+While running: type and press Enter to transmit CW; Page Up/Down tune +/-10 Hz,
+left/right arrows move the cursor, up/down browse the TX history, Ctrl+N toggles NR.
+Type / in the TX field to list the commands (/help, /settings, /quit ...);
+// sends a leading /.
+check-callsign needs an Internet connection and a terminal shared by stdout and stderr.
 Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; overlapping windows
 of 25..40 characters, or short blocks after 2 seconds of inactivity.
 ";
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub device: String,
@@ -51,8 +41,11 @@ pub struct Config {
     pub frequency: f64,
     pub threshold: f64,
     pub wpm: f64,
-    pub status: bool,
-    pub callsigns: bool,
+    /// Obsolete: the status bar is always shown. Still accepted in old files.
+    #[serde(default, rename = "status", skip_serializing)]
+    pub _status: Option<bool>,
+    #[serde(alias = "callsigns")]
+    pub check_callsign: bool,
     pub mycallsign: Option<String>,
     pub ollama: bool,
     pub ollama_model: String,
@@ -60,10 +53,18 @@ pub struct Config {
     pub ollama_prompt: PathBuf,
     pub ollama_debug: Option<PathBuf>,
     pub rigctld: Option<SocketAddr>,
+    /// Where the CTY callsign database is downloaded from (HTTPS only).
+    pub cty_url: String,
     /// Transmit macros: keys `f1`..`f12`, text may contain `{MYCALL}`.
     pub macros: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     pub macro_texts: [Option<String>; 12],
+    /// The configuration file this was loaded from, or will be saved to.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
+    /// True when the settings screen must be shown before starting.
+    #[serde(skip)]
+    pub needs_setup: bool,
 }
 
 impl Default for Config {
@@ -76,17 +77,20 @@ impl Default for Config {
             frequency: 600.0,
             threshold: 0.01,
             wpm: 20.0,
-            status: false,
-            callsigns: false,
+            _status: None,
+            check_callsign: false,
             mycallsign: None,
             ollama: false,
-            ollama_model: "qwen2.5:0.5b".into(),
+            ollama_model: "qwen2.5:7b".into(),
             ollama_port: 11434,
             ollama_prompt: PathBuf::from("ollama-prompt.md"),
             ollama_debug: None,
             rigctld: None,
+            cty_url: callsign::DEFAULT_URL.into(),
             macros: Default::default(),
             macro_texts: Default::default(),
+            path: None,
+            needs_setup: false,
         }
     }
 }
@@ -127,106 +131,99 @@ fn build_macros(
 
 fn normalize_mycallsign(callsign: &mut str) -> Result<(), String> {
     if !callsign::plausible_base_callsign(callsign) {
-        return Err("--mycallsign: invalid base callsign".into());
+        return Err("mycallsign: invalid base callsign".into());
     }
     callsign.make_ascii_uppercase();
     Ok(())
 }
 
+/// True when both the keyboard and the screen are the user's terminal.
+pub fn interactive_terminal() -> bool {
+    io::stdin().is_terminal() && crate::terminal::shared_terminal()
+}
+
+/// Default location of the configuration file.
+pub fn default_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("cwvista").join("cwvista.toml"))
+}
+
+/// Reads the configuration file. In an interactive terminal a missing, empty
+/// or incomplete file (no callsign) asks for the settings screen instead of failing.
+fn load_file(path: &Path, interactive: bool) -> Result<Config, String> {
+    let setup = |path: &Path| Config {
+        path: Some(path.to_owned()),
+        needs_setup: true,
+        ..Config::default()
+    };
+    match std::fs::read_to_string(path) {
+        Ok(content) if content.trim().is_empty() && interactive => Ok(setup(path)),
+        Ok(content) => {
+            let mut config: Config = toml::from_str(&content)
+                .map_err(|error| format!("invalid config file '{}': {error}", path.display()))?;
+            config.needs_setup = interactive && config.mycallsign.is_none();
+            config.path = Some(path.to_owned());
+            Ok(config)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && interactive => Ok(setup(path)),
+        Err(error) => Err(format!(
+            "cannot read config file '{}': {error}",
+            path.display()
+        )),
+    }
+}
+
 pub fn parse_args() -> Result<Option<Config>, String> {
     let arguments: Vec<String> = env::args().skip(1).collect();
-    let mut config = if arguments.iter().any(|arg| arg == "--config") {
-        if arguments.len() == 1 {
-            return Err("--config requires a file path".into());
+    let interactive = interactive_terminal();
+    let config = match arguments.as_slice() {
+        [] => match default_path() {
+            Some(path) if interactive || path.exists() => load_file(&path, interactive)?,
+            _ => Config::default(),
+        },
+        [flag] if flag == "-h" || flag == "--help" => return Ok(None),
+        [flag] if flag == "--config" => return Err("--config requires a file path".into()),
+        [flag, path] if flag == "--config" && !path.starts_with('-') => {
+            load_file(Path::new(path), interactive)?
         }
-        if arguments.len() != 2 || arguments[0] != "--config" || arguments[1].starts_with('-') {
+        _ if arguments.iter().any(|arg| arg == "--config") => {
             return Err("--config cannot be combined with any other argument".into());
         }
-        let path = &arguments[1];
-        let content = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read config file '{path}': {error}"))?;
-        toml::from_str(&content)
-            .map_err(|error| format!("invalid config file '{path}': {error}"))?
-    } else {
-        Config::default()
-    };
-    let using_config = arguments.first().is_some_and(|arg| arg == "--config");
-    let mut args = if using_config { Vec::new() } else { arguments }.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--stdin" => config.stdin = true,
-            "--status" => config.status = true,
-            "--callsigns" => config.callsigns = true,
-            "--ollama" => config.ollama = true,
-            "--device" | "--output-device" | "--rate" | "--frequency" | "--threshold" | "--wpm"
-            | "--ollama-model" | "--ollama-port" | "--ollama-prompt" | "--ollama-debug"
-            | "--rigctld" | "--mycallsign" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("{arg}: valore mancante"))?;
-                match arg.as_str() {
-                    "--device" => config.device = value,
-                    "--output-device" => config.output_device = value,
-                    "--mycallsign" => {
-                        let mut callsign = value;
-                        normalize_mycallsign(&mut callsign)?;
-                        config.mycallsign = Some(callsign);
-                    }
-                    "--ollama-model" => config.ollama_model = value,
-                    "--ollama-prompt" => config.ollama_prompt = value.into(),
-                    "--ollama-debug" => config.ollama_debug = Some(value.into()),
-                    "--rigctld" => {
-                        config.rigctld = Some(
-                            value
-                                .parse()
-                                .map_err(|_| format!("{arg}: use a numeric IP:PORT"))?,
-                        );
-                    }
-                    "--ollama-port" => {
-                        config.ollama_port =
-                            value.parse().map_err(|_| format!("{arg}: invalid value"))?
-                    }
-                    "--rate" => {
-                        config.rate = value.parse().map_err(|_| format!("{arg}: invalid value"))?
-                    }
-                    "--frequency" => {
-                        config.frequency =
-                            value.parse().map_err(|_| format!("{arg}: invalid value"))?
-                    }
-                    "--threshold" => {
-                        config.threshold =
-                            value.parse().map_err(|_| format!("{arg}: invalid value"))?
-                    }
-                    "--wpm" => {
-                        config.wpm = value.parse().map_err(|_| format!("{arg}: invalid value"))?
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            _ => return Err(format!("unknown option: {arg}")),
+        [other, ..] => {
+            return Err(format!(
+                "unknown option: {other} (only --config FILE and --help exist; \
+                 everything else is set in the configuration file)"
+            ));
         }
-    }
+    };
+    finish(config).map(Some)
+}
+
+/// Validates a configuration and expands its macros.
+pub fn finish(mut config: Config) -> Result<Config, String> {
     // At least four samples per cycle and sufficient time resolution for CW.
     if !(8000..=192000).contains(&config.rate) {
-        return Err("--rate must be between 8000 and 192000 Hz".into());
+        return Err("rate must be between 8000 and 192000 Hz".into());
     }
     if !config.frequency.is_finite()
         || !(100.0..=config.rate as f64 / 4.0).contains(&config.frequency)
     {
-        return Err("--frequency must be between 100 Hz and a quarter of the sample rate".into());
+        return Err("frequency must be between 100 Hz and a quarter of the sample rate".into());
     }
     if !config.threshold.is_finite() || !(0.0001..=1.0).contains(&config.threshold) {
-        return Err("--threshold must be between 0.0001 and 1".into());
+        return Err("threshold must be between 0.0001 and 1".into());
     }
     if !config.wpm.is_finite() || !(5.0..=60.0).contains(&config.wpm) {
-        return Err("--wpm must be between 5 and 60".into());
+        return Err("wpm must be between 5 and 60".into());
     }
     if config.device.is_empty() {
-        return Err("--device cannot be empty".into());
+        return Err("device cannot be empty".into());
     }
     if config.output_device.is_empty() {
-        return Err("--output-device cannot be empty".into());
+        return Err("output-device cannot be empty".into());
     }
     if let Some(callsign) = &mut config.mycallsign {
         normalize_mycallsign(callsign)?;
@@ -236,9 +233,17 @@ pub fn parse_args() -> Result<Option<Config>, String> {
         return Err("invalid Ollama model or port".into());
     }
     if config.ollama_debug.is_some() && !config.ollama {
-        return Err("--ollama-debug requires --ollama".into());
+        return Err("ollama-debug requires ollama".into());
     }
-    Ok(Some(config))
+    if config.check_callsign
+        && (!config.cty_url.starts_with("https://") || config.cty_url.contains(char::is_whitespace))
+    {
+        return Err("cty-url is required with check-callsign and must be an https:// URL".into());
+    }
+    if config.ollama && config.ollama_prompt.as_os_str().is_empty() {
+        return Err("ollama-prompt is required with ollama".into());
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -270,7 +275,9 @@ rigctld = "127.0.0.1:4532"
         .unwrap();
         assert_eq!(config.device, "hw:1,0");
         assert_eq!(config.output_device, "hw:2,0");
-        assert!(config.stdin && config.status && config.callsigns && config.ollama);
+        assert!(
+            config.stdin && config._status == Some(true) && config.check_callsign && config.ollama
+        );
         assert_eq!(config.rate, 48000);
         assert_eq!(config.frequency, 700.0);
         assert_eq!(config.threshold, 0.02);

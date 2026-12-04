@@ -9,10 +9,32 @@ impl Display {
         if !input.is_empty() {
             self.help_visible = false;
         }
+        let suggestions = crate::tuning::suggestions(input);
+        if suggestions != self.suggestions {
+            self.suggestion_selected = 0;
+        }
+        self.suggestions = suggestions;
         self.input = Some(input.to_owned());
         self.input_cursor = cursor;
         self.input_error = error;
         self.draw()
+    }
+
+    /// Moves the highlighted command suggestion.
+    pub fn suggestion_move(&mut self, delta: isize) -> io::Result<()> {
+        let last = self.suggestions.len().saturating_sub(1);
+        self.suggestion_selected = self
+            .suggestion_selected
+            .saturating_add_signed(delta)
+            .min(last);
+        self.draw()
+    }
+
+    /// The highlighted command suggestion, if any are shown.
+    pub fn suggestion_choice(&self) -> Option<&'static str> {
+        self.suggestions
+            .get(self.suggestion_selected)
+            .map(|(command, _)| *command)
     }
 
     pub fn screen_command(&mut self, command: ScreenCommand) {
@@ -34,7 +56,7 @@ impl Display {
                 self.signal_history.clear();
                 self.signal_history_since = Some(Instant::now());
             }
-            ScreenCommand::Redraw => {}
+            ScreenCommand::Redraw | ScreenCommand::Settings | ScreenCommand::Quit => {}
             ScreenCommand::Help => self.help_visible = true,
         }
     }

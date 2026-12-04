@@ -43,18 +43,27 @@ Optional extras:
 ## Quick start
 
 ```console
-./target/release/cwvista --frequency 600 --status
+./target/release/cwvista
 ```
 
-Set `--frequency` to the pitch of the CW tone you hear. Stop with Ctrl-C.
+The first time, a settings screen opens (see [Settings screen](#settings-screen)):
+fill in your callsign, the tone you hear and the rest, press `S`, and the
+program starts. Stop with Ctrl-C or `/quit`.
 
-- The default audio input is used. List devices with `arecord -L` and pick one
-  with `--device NAME`.
-- `--status` shows the level bar and the speed above the text.
+The only command-line options are:
+
+| Option | Meaning |
+| --- | --- |
+| `--config FILE` | Read the settings from this TOML file |
+| `-h`, `--help` | Show help |
+
+Everything else is a setting in the configuration file.
+
+- The level bar and the speed are always shown above the text.
 - A new line starts after two seconds of silence, and after a word that
   normally ends a turn (`K`, `KN`, `AR`, `SK`). Display only.
-- To save the text, redirect it: `cwvista --status > received.txt`.
-- `cwvista --help` lists every option.
+- To save the text, redirect it: `cwvista > received.txt` (the screen goes to
+  stderr only when stdout is a terminal).
 
 ### Useful keys
 
@@ -64,60 +73,40 @@ Set `--frequency` to the pitch of the CW tone you hear. Stop with Ctrl-C.
 | Ctrl+N | Noise-reduction filter on/off (off at startup) |
 | Enter | Send the text typed in the TX line |
 
-## Options
-
-| Option | Meaning | Default |
-| --- | --- | --- |
-| `-h`, `--help` | Show help | |
-| `--config PATH` | Read options from a TOML file (use it alone) | |
-| `--device NAME` | ALSA input device | `default` |
-| `--output-device NAME` | ALSA output device (transmit tone) | `default` |
-| `--stdin` | Read raw audio from stdin instead of `arecord` | off |
-| `--rate HZ` | Sample rate, 8000 to 192000 | `8000` |
-| `--frequency HZ` | Tone frequency, 100 to rate/4 | `600` |
-| `--threshold N` | Minimum signal level, 0.0001 to 1 | `0.01` |
-| `--wpm N` | Starting speed guess, 5 to 60 | `20` |
-| `--status` | Show frequency, filter, level and WPM | off |
-| `--callsigns` | Highlight callsigns, show country data | off |
-| `--mycallsign CALL` | Your callsign (shown in the status bar, excluded from recognition) | |
-| `--rigctld IP:PORT` | Use a radio through Hamlib | off |
-| `--ollama` | Enable AI correction | off |
-| `--ollama-model NAME` | Ollama model | `qwen2.5:0.5b` |
-| `--ollama-port N` | Ollama port | `11434` |
-| `--ollama-prompt FILE` | Prompt file | `./ollama-prompt.md` |
-| `--ollama-debug FILE` | Log requests and answers (needs `--ollama`) | off |
-
-The other `--ollama-*` options only set parameters; `--ollama` turns the
-feature on.
-
-### Examples
-
-```console
-# callsigns, with your own excluded
-./target/release/cwvista --status --callsigns --mycallsign IZ1ABC
-
-# choose device, tone, threshold and speed
-./target/release/cwvista --device hw:1,0 --frequency 700 --threshold 0.02 --wpm 25 --status
-
-# read raw audio from another program and save the text
-arecord -q -t raw -f S16_LE -c 1 -r 8000 | ./target/release/cwvista --stdin --status > received.txt
-```
-
-Raw audio must be mono, 16-bit little-endian PCM at the `--rate` sample rate.
-Convert WAV and other formats first. With `--stdin` the program exits at the
-end of the stream.
-
 ## Configuration file
 
-Instead of repeating options, put them in a TOML file. Keys are the long option
-names without `--`; flags are `true` or `false`; omitted keys use the defaults.
+All the settings live in one TOML file. Without arguments the program reads
+`~/.config/cwvista/cwvista.toml` (or `$XDG_CONFIG_HOME/cwvista/cwvista.toml`);
+`--config FILE` reads another one. Keys are listed below; flags are `true` or
+`false`; omitted keys use the defaults.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `mycallsign` | Your callsign (shown in the status bar, excluded from recognition, used by `{MYCALL}` in macros) | required in the settings screen |
+| `device` | ALSA input device | `default` |
+| `output-device` | ALSA output device (transmit tone) | `default` |
+| `stdin` | Read raw audio from stdin instead of `arecord` | `false` |
+| `rate` | Sample rate, 8000 to 192000 | `8000` |
+| `frequency` | Tone frequency, 100 to rate/4 | `600` |
+| `threshold` | Minimum signal level, 0.0001 to 1 | `0.01` |
+| `wpm` | Starting speed guess, 5 to 60 | `20` |
+| `ollama` | Enable AI correction | `false` |
+| `ollama-model` | Ollama model (with `ollama`) | `qwen2.5:7b` |
+| `ollama-port` | Ollama port (with `ollama`) | `11434` |
+| `ollama-prompt` | Prompt file (with `ollama`) | `ollama-prompt.md` |
+| `ollama-debug` | Log requests and answers (needs `ollama`, optional) | off |
+| `rigctld` | Use a radio through Hamlib, `IP:PORT` | off |
+| `check-callsign` | Highlight callsigns, show country data | `false` |
+| `cty-url` | Where the CTY database is downloaded from (HTTPS only; with `check-callsign`) | the country-files.com URL |
+| `[macros]` `f1`..`f12` | Transmit macros (see below) | none |
+
+Older files with `callsigns` (now `check-callsign`) or `status` (obsolete: the
+status bar is always shown) are still accepted.
 
 ```toml
-device = "default"
-frequency = 600
-status = true
-callsigns = true
 mycallsign = "IZ1ABC"
+frequency = 600
+check-callsign = true
 rigctld = "127.0.0.1:4532"
 ollama = true
 ollama-model = "qwen2.5:7b"
@@ -129,29 +118,63 @@ Start with:
 ./target/release/cwvista --config cwvista.toml
 ```
 
-`--config` cannot be combined with other arguments. Unknown keys and invalid
-values are rejected. Relative paths are relative to the current directory.
+Unknown keys and invalid values are rejected. Relative paths are relative to
+the current directory.
+
+### Reading audio from another program
+
+Set `stdin = true` in a file and pipe the audio in:
+
+```console
+arecord -q -t raw -f S16_LE -c 1 -r 8000 | ./target/release/cwvista --config pipe.toml > received.txt
+```
+
+Raw audio must be mono, 16-bit little-endian PCM at the `rate` sample rate.
+Convert WAV and other formats first. With `stdin = true` the program exits at
+the end of the stream.
+
+### Settings screen
+
+Every key of the file can be edited from a screen inside the program, so you
+never have to edit the TOML by hand:
+
+- It opens by itself at start-up in an interactive terminal when the file does
+  not exist, is empty, or has no `mycallsign`.
+- Type `/settings` in the transmit bar at any time to open it again.
+- `↑`/`↓` select, `Enter` edits a value (or toggles a yes/no one), `S` saves and
+  `Esc` closes. Values are checked as you confirm them and again when saving.
+  Empty optional values (`rigctld`, `ollama-debug`, macros) are left out of the
+  file.
+- Some values depend on a switch: `cty-url` can only be edited when
+  `check-callsign` is on (and is then required); the Ollama options
+  (`ollama-model`, `ollama-port`, `ollama-prompt`, all required, and the
+  optional `ollama-debug`) only when `ollama` is on. Disabled rows are greyed.
+- At the first start you cannot skip it while a required value (such as your
+  callsign) is missing: `Esc` warns you, and a second `Esc` quits the program.
+- The file is rewritten completely, so comments in it are not kept. Changes
+  take effect the next time the program starts, except at the first start,
+  where the saved values are used right away.
 
 ## Reading the screen
 
 On start-up, in an interactive terminal, a short animation keys "CWVISTA" in
-Morse, in plain ASCII and with sound (a tone at `--frequency` played with
-`aplay` on `--output-device`, if available), then stays visible for one second
+Morse, in plain ASCII and with sound (a tone at `frequency` played with
+`aplay` on `output-device`, if available), then stays visible for one second
 before the screen appears.
 
 - **Level bar**: tone level from -60 to 0 dB, with a magenta peak marker. It
   also shows the frequency, filter and WPM.
 - **AUDIO graph**: recent tone level over about 6 seconds (hidden on small
   terminals). Its dot is green when a tone is detected within 25 Hz of
-  `--frequency`, yellow with an arrow when a tone is detected but off frequency (`↑` raise
+  `frequency`, yellow with an arrow when a tone is detected but off frequency (`↑` raise
   the frequency, `↓` lower it),
   red while transmitting and gray otherwise.
 - **AI dot**: green during an Ollama request, red on error, gray when idle.
 
 ### Tuning tips
 
-- Set `--frequency` close to the received tone: the detector is selective.
-- Raise `--threshold` if noise is decoded as letters.
+- Set `frequency` close to the received tone: the detector is selective.
+- Raise `threshold` if noise is decoded as letters.
 - Turn on the noise filter (Ctrl+N) for noisy bands. It may still decode noise
   or miss weak signals, and it does not remove interference on the same
   frequency.
@@ -159,12 +182,12 @@ before the screen appears.
 
 ## Callsign recognition
 
-`--callsigns` highlights plausible callsigns in green and lists the three most
+`check-callsign` highlights plausible callsigns in green and lists the three most
 recent ones below the status, with country (DXCC), continent, CQ/ITU zones,
 approximate coordinates and UTC offset.
 
 - The CTY database is downloaded in the background to
-  `${XDG_CACHE_HOME:-$HOME/.cache}/cwcli/cty_wt_mod.dat` and refreshed when it
+  `${XDG_CACHE_HOME:-$HOME/.cache}/cwvista/cty_wt_mod.dat` and refreshed when it
   is a week old. If a download fails, the old copy is kept and the screen shows
   an error. Decoding is never blocked.
 - The data comes from the prefix, so it is not necessarily where the station
@@ -185,11 +208,13 @@ Screen commands (press Enter; they are not transmitted):
 
 | Command | Action |
 | --- | --- |
-| `/CLEAR` | Clear the RX/TX text |
-| `/CLEAR CALLS` | Clear the recent callsigns |
-| `/CLEAR AUDIO` | Clear the audio graph |
-| `/REDRAW` | Redraw the screen |
-| `/HELP` | Show this list |
+| `/clear` | Clear the RX/TX text |
+| `/clear calls` | Clear the recent callsigns |
+| `/clear audio` | Clear the audio graph |
+| `/redraw` | Redraw the screen |
+| `/settings` | Edit the configuration file |
+| `/quit` | Say 73 and exit (also `/exit`, or Ctrl-C) |
+| `/help` | Show this list |
 
 To send a text that starts with `/`, double the slash: `//P` sends `/P`.
 
@@ -218,7 +243,7 @@ or desktops capture some function keys (F1 for help, F10 for the menu, F11 for
 full screen).
 
 **Without a radio**, `aplay` plays a tone at the current frequency on
-`--output-device`. The speed follows the last received WPM (or `--wpm`). This
+`output-device`. The speed follows the last received WPM (or `wpm`). This
 only produces audio: it does not control PTT.
 
 **Transmitted text** appears in pink in the RX/TX area. The whole message is
@@ -233,7 +258,7 @@ receiving. Without a transmission, Esc clears the text typed in the transmit
 bar.
 
 **While transmitting**, reception is paused, so anything received in the
-meantime is lost. Transmit is unavailable with `--stdin` or redirected output.
+meantime is lost. Transmit is unavailable with `stdin = true` or redirected output.
 
 ### Radio with Hamlib
 
@@ -244,19 +269,15 @@ with `rigctl -l`. Start `rigctld` in one terminal, for example for an IC-7300:
 rigctld -m 3073 -r /dev/ttyUSB0 -s 19200 -T 127.0.0.1
 ```
 
-Then, in another terminal:
-
-```console
-./target/release/cwvista --rigctld 127.0.0.1:4532 --status
-```
-
-The status bar then shows the radio frequency (`RF`), the audio `Tone`, and
+Then, in another terminal, set `rigctld = "127.0.0.1:4532"` in the
+configuration file (the settings screen proposes this address) and start
+`cwvista`. The status bar then shows the radio frequency (`RF`), the audio `Tone`, and
 the S-meter (`S.`, refreshed about once a second). `S--` means the radio does
 not support it and `S?` means the reading is unavailable. The frequency drops
 the last Hz digit: 28049100 Hz is shown as `28.049.10`. RIT/XIT and split are
 not taken into account.
 
-With `--rigctld`, text is sent with the radio's own keyer instead of `aplay`:
+With `rigctld` set, text is sent with the radio's own keyer instead of `aplay`:
 
 - The radio must be in CW/CWR mode with full break-in, and Hamlib must support
   the needed keyer commands.

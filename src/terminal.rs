@@ -2,6 +2,7 @@ mod callsigns;
 mod corrections;
 mod levels;
 mod render;
+mod settings_view;
 mod transmission;
 
 use std::collections::VecDeque;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::callsign::{self, Database};
 use crate::correction::{Phase, Status};
 use crate::decoder::ToneOffset;
+use crate::settings::Settings;
 use crate::tuning::ScreenCommand;
 use unicode_width::UnicodeWidthChar;
 
@@ -291,7 +293,10 @@ pub struct Display {
     input: Option<String>,
     input_cursor: usize,
     input_error: Option<String>,
+    suggestions: Vec<(&'static str, &'static str)>,
+    suggestion_selected: usize,
     help_visible: bool,
+    settings: Option<Settings>,
     transmitting: bool,
 }
 
@@ -330,7 +335,10 @@ impl Display {
             input: None,
             input_cursor: 0,
             input_error: None,
+            suggestions: Vec::new(),
+            suggestion_selected: 0,
             help_visible: false,
+            settings: None,
             transmitting: false,
         }
     }
@@ -643,9 +651,9 @@ mod tests {
         let mut output = Vec::new();
         display.render(&mut output, 100, 15).unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("/CLEAR CALLS"));
-        assert!(output.contains("/CLEAR AUDIO"));
-        assert!(output.contains("/REDRAW"));
+        assert!(output.contains("/clear calls"));
+        assert!(output.contains("/clear audio"));
+        assert!(output.contains("/redraw"));
         assert!(output.contains("//text"));
         assert_eq!(display.text.len(), 1);
         display.input("C", 1, None).unwrap();
@@ -1771,7 +1779,7 @@ mod tests {
         let (_, graph) = rendered.split_once("\x1b[2;1H").unwrap();
         assert!(graph.find("┃").unwrap() < graph.find("▇").unwrap());
         assert!(!graph.split("\x1b[3;1H").next().unwrap().contains('│'));
-        assert!(rendered.ends_with("\x1b[3;1HE"));
+        assert!(rendered.ends_with("\x1b[4;1HE"));
 
         let mut output = Vec::new();
         display.render(&mut output, 60, 8).unwrap();
@@ -1850,6 +1858,24 @@ mod tests {
             assert!(output.contains("\x1b[48;5;237m \x1b[0m"));
             assert!(output.ends_with("\x1b[2;1HE"));
         }
+    }
+
+    #[test]
+    fn command_suggestions_are_listed_above_the_transmit_bar() {
+        let mut display = Display::new(false, 600.0);
+        display.enable_input();
+        let mut frame = Vec::new();
+        display.input("/se", 3, None).unwrap();
+        display.render(&mut frame, 80, 24).unwrap();
+        let text = String::from_utf8(frame).unwrap();
+        assert!(text.contains("/settings"));
+        assert!(!text.contains("/quit"));
+        assert_eq!(display.suggestion_choice(), Some("/settings"));
+        display.input("/", 1, None).unwrap();
+        display.suggestion_move(2).unwrap();
+        assert_eq!(display.suggestion_choice(), Some("/clear audio"));
+        display.input("hello", 5, None).unwrap();
+        assert_eq!(display.suggestion_choice(), None);
     }
 
     #[test]

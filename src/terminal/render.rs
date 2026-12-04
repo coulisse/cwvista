@@ -36,8 +36,7 @@ impl Display {
                             + input_rows
                             + if self.callsigns_enabled { 4 } else { 0 },
             );
-        let separator_rows =
-            usize::from(self.callsigns_enabled && rows >= 4 + input_rows + graph_rows);
+        let separator_rows = usize::from(rows >= 4 + input_rows + graph_rows);
         let info_rows = if self.callsigns_enabled {
             rows.saturating_sub(2 + input_rows + graph_rows + separator_rows)
                 .min(CALLSIGN_ROWS)
@@ -71,6 +70,9 @@ impl Display {
         columns: usize,
         rows: usize,
     ) -> io::Result<()> {
+        if let Some(settings) = &self.settings {
+            return self.render_settings(output, settings, columns, rows);
+        }
         let layout = self.layout(columns, rows);
         write!(output, "\x1b[H\x1b[2J")?;
         if columns < 60 || (columns < 75 && self.mycallsign.is_some()) {
@@ -96,6 +98,7 @@ impl Display {
             self.render_text(output, &layout)?;
         }
         if layout.input_rows > 0 {
+            self.render_suggestions(output, &layout)?;
             self.render_input(output, &layout)?;
         }
         Ok(())
@@ -380,12 +383,14 @@ impl Display {
             ..
         } = *layout;
         for (index, text) in [
-            "Commands (type to close):",
-            "/CLEAR       Clear RX/TX text",
-            "/CLEAR CALLS Clear callsigns",
-            "/CLEAR AUDIO Clear audio graph",
-            "/REDRAW      Redraw the screen",
-            "/HELP        Show this help",
+            "Commands (type to close; typing / lists them, Tab completes):",
+            "/clear       Clear RX/TX text",
+            "/clear calls Clear callsigns",
+            "/clear audio Clear audio graph",
+            "/redraw      Redraw the screen",
+            "/settings    Edit the configuration file",
+            "/quit        Say 73 and exit (also /exit, or Ctrl-C)",
+            "/help        Show this help",
             "//text       Transmit /text",
             "F1..F12      Insert a macro (see [macros] in the config)",
             "Esc          Stop the transmission, or clear the TX bar",
@@ -471,6 +476,35 @@ impl Display {
     }
 
     /// The TX bar: border, prompt, typed text or error, cursor position.
+    /// Command suggestions, drawn over the bottom of the text area, above the TX bar.
+    fn render_suggestions(&self, output: &mut impl Write, layout: &Layout) -> io::Result<()> {
+        let Layout {
+            rows,
+            width,
+            input_rows,
+            height,
+            ..
+        } = *layout;
+        let count = self.suggestions.len().min(height);
+        let first_row = rows.saturating_sub(input_rows + count) + 1;
+        for (index, (command, description)) in self.suggestions.iter().take(count).enumerate() {
+            write!(output, "\x1b[{};1H\x1b[2K", first_row + index)?;
+            let mut line = StatusLine::new(output, width);
+            let selected = index == self.suggestion_selected;
+            line.write(if selected { "▸ " } else { "  " }, style::TRANSMIT)?;
+            line.write(
+                &format!("{command:<14}"),
+                if selected {
+                    style::ACCENT
+                } else {
+                    style::LABEL
+                },
+            )?;
+            line.write(description, style::MUTED)?;
+        }
+        Ok(())
+    }
+
     fn render_input(&self, output: &mut impl Write, layout: &Layout) -> io::Result<()> {
         let Layout {
             columns,

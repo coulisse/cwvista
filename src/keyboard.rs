@@ -1,6 +1,8 @@
 //! Keyboard thread: tuning keys, TX input line, macros and Esc.
 
+use crate::config::{self, Config};
 use crate::output::{lock_display, DisplayHandle};
+use crate::settings::{Outcome, Settings};
 use crate::shutdown::Shutdown;
 use crate::{transmit, tuning};
 use std::io::{self, Write};
@@ -22,192 +24,299 @@ pub struct Context {
     pub transmit_tx: SyncSender<String>,
     pub max_frequency: f64,
     pub macros: [Option<String>; 12],
+    /// The running configuration, edited by the settings screen.
+    pub config: Config,
+    /// Set by /QUIT: print a farewell once the screen is released.
+    pub farewell: Arc<AtomicBool>,
+    /// Shown in the TX bar when the program starts (for example why the AI is off).
+    pub startup_notice: Option<String>,
+}
+
+const MAX_INPUT: usize = 512;
+
+/// The keyboard thread's state: the TX bar text, its cursor and the history.
+struct Keys {
+    context: Context,
+    display: Option<DisplayHandle>,
+    input: String,
+    cursor: usize,
+    history: tuning::TransmissionHistory,
+}
+
+impl Keys {
+    fn new(context: Context) -> Self {
+        Self {
+            display: context.display.clone(),
+            context,
+            input: String::new(),
+            cursor: 0,
+            history: tuning::TransmissionHistory::default(),
+        }
+    }
+
+    /// Redraws the TX bar, if there is a screen.
+    fn show(&self, error: Option<String>) -> io::Result<()> {
+        if let Some(display) = &self.display {
+            lock_display(display)?.input(&self.input, self.cursor, error)?;
+        }
+        Ok(())
+    }
+
+    fn set_input(&mut self, text: &str) {
+        self.input = text.to_owned();
+        self.cursor = self.input.len();
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    /// The command highlighted in the suggestion list, if one is shown.
+    fn chosen_command(&self) -> io::Result<Option<&'static str>> {
+        match &self.display {
+            Some(display) => Ok(lock_display(display)?.suggestion_choice()),
+            None => Ok(None),
+        }
+    }
+
+    fn handle(&mut self, key: tuning::Key) -> io::Result<()> {
+        if self.settings_screen_key(&key)? {
+            return Ok(());
+        }
+        match key {
+            tuning::Key::Tune(delta) => self.tune(delta),
+            tuning::Key::ToggleNoise => self.toggle_noise(),
+            tuning::Key::PreviousTransmission => self.browse(-1),
+            tuning::Key::NextTransmission => self.browse(1),
+            tuning::Key::Tab => {
+                if let Some(command) = self.chosen_command()? {
+                    self.set_input(command);
+                    self.show(None)?;
+                }
+                Ok(())
+            }
+            tuning::Key::CursorLeft => self.move_cursor(self.cursor.saturating_sub(1)),
+            tuning::Key::CursorRight => self.move_cursor((self.cursor + 1).min(self.input.len())),
+            tuning::Key::Character(character) => self.insert(&character.to_string()),
+            tuning::Key::Escape => self.escape(),
+            tuning::Key::Macro(number) => self.macro_key(number),
+            tuning::Key::InvalidInput => self.show(Some("Use only ASCII Morse characters".into())),
+            tuning::Key::Backspace => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.input.remove(self.cursor);
+                }
+                self.show(None)
+            }
+            tuning::Key::Enter => self.enter(),
+        }
+    }
+
+    /// While the settings screen is open it gets every key. True if it took this one.
+    fn settings_screen_key(&mut self, key: &tuning::Key) -> io::Result<bool> {
+        let Some(display) = self.display.clone() else {
+            return Ok(false);
+        };
+        let mut screen = lock_display(&display)?;
+        if !screen.settings_active() {
+            return Ok(false);
+        }
+        let outcome = screen.settings_key(key.clone())?;
+        drop(screen);
+        let notice = match outcome {
+            Outcome::Saved(saved) => Some(format!(
+                "Settings saved ({}): restart to apply",
+                saved
+                    .path
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            )),
+            _ => None,
+        };
+        self.show(notice)?;
+        Ok(true)
+    }
+
+    fn tune(&self, delta: i32) -> io::Result<()> {
+        let context = &self.context;
+        let current = f64::from_bits(context.frequency.load(Ordering::Relaxed));
+        let next = tuning::adjust_frequency(current, delta, context.max_frequency);
+        if next != current {
+            context.frequency.store(next.to_bits(), Ordering::Relaxed);
+            if let Some(display) = &self.display {
+                lock_display(display)?.frequency(next)?;
+            } else {
+                writeln!(io::stderr().lock(), "\nFrequency: {next} Hz")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn toggle_noise(&self) -> io::Result<()> {
+        let enabled = !self.context.noise_filter.load(Ordering::Relaxed);
+        self.context.noise_filter.store(enabled, Ordering::Relaxed);
+        if let Some(display) = &self.display {
+            lock_display(display)?.noise_filter(enabled)?;
+        } else {
+            writeln!(
+                io::stderr().lock(),
+                "\nNoise filter: {}",
+                if enabled { "ON" } else { "OFF" }
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Up (-1) and Down (+1): pick a command while suggestions are shown, otherwise
+    /// browse the transmission history.
+    fn browse(&mut self, delta: isize) -> io::Result<()> {
+        if !tuning::suggestions(&self.input).is_empty() {
+            if let Some(display) = &self.display {
+                lock_display(display)?.suggestion_move(delta)?;
+            }
+            return Ok(());
+        }
+        let previous = self.input.clone();
+        if delta < 0 {
+            self.history.previous(&mut self.input);
+        } else {
+            self.history.next(&mut self.input);
+        }
+        if self.input != previous {
+            self.cursor = self.input.len();
+        }
+        self.show(None)
+    }
+
+    fn move_cursor(&mut self, cursor: usize) -> io::Result<()> {
+        self.cursor = cursor;
+        self.show(None)
+    }
+
+    fn insert(&mut self, text: &str) -> io::Result<()> {
+        let error = if self.input.len() + text.len() <= MAX_INPUT {
+            self.input.insert_str(self.cursor, text);
+            self.cursor += text.len();
+            None
+        } else {
+            Some(format!("At most {MAX_INPUT} characters"))
+        };
+        self.show(error)
+    }
+
+    fn macro_key(&mut self, number: u8) -> io::Result<()> {
+        match self.context.macros[usize::from(number) - 1].clone() {
+            None => self.show(Some(format!("Macro F{number} is not defined"))),
+            Some(text) => self.insert(&text),
+        }
+    }
+
+    /// Stops a transmission in progress; otherwise clears the TX bar.
+    fn escape(&mut self) -> io::Result<()> {
+        if self.context.busy.load(Ordering::SeqCst) {
+            self.context.abort.request();
+        } else if !self.input.is_empty() {
+            self.clear_input();
+            self.history.reset();
+            self.show(None)?;
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self) -> io::Result<()> {
+        // Enter on a partly typed command runs the highlighted suggestion.
+        if !tuning::suggestions(&self.input).is_empty()
+            && !matches!(
+                tuning::parse_submission(&self.input),
+                tuning::Submission::Command(_)
+            )
+        {
+            if let Some(command) = self.chosen_command()? {
+                self.set_input(command);
+            }
+        }
+        match tuning::parse_submission(&self.input) {
+            tuning::Submission::Command(command) => self.run_command(command),
+            tuning::Submission::UnknownCommand => {
+                self.show(Some("Unknown command: type /help".into()))
+            }
+            tuning::Submission::Transmit(text) => {
+                let text = text.to_owned();
+                self.transmit(&text)
+            }
+        }
+    }
+
+    fn run_command(&mut self, command: tuning::ScreenCommand) -> io::Result<()> {
+        if matches!(command, tuning::ScreenCommand::Quit) {
+            self.context.farewell.store(true, Ordering::SeqCst);
+            self.context.stop.request();
+            return Ok(());
+        }
+        self.clear_input();
+        let Some(display) = self.display.clone() else {
+            return Ok(());
+        };
+        let mut display = lock_display(&display)?;
+        if matches!(command, tuning::ScreenCommand::Settings) {
+            let config = &self.context.config;
+            match config.path.clone().or_else(config::default_path) {
+                Some(path) => display.open_settings(Settings::new(config, path, false)),
+                None => display.input(
+                    &self.input,
+                    self.cursor,
+                    Some("No config path: set HOME or XDG_CONFIG_HOME".into()),
+                ),
+            }
+        } else {
+            display.screen_command(command);
+            display.input(&self.input, self.cursor, None)
+        }
+    }
+
+    /// Queues a message for transmission.
+    fn transmit(&mut self, text: &str) -> io::Result<()> {
+        let error = match transmit::normalize(text) {
+            Err(error) => Some(error),
+            Ok(text) => {
+                let busy = &self.context.busy;
+                if busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    Some("Transmission already in progress".into())
+                } else {
+                    self.context.abort.clear();
+                    if self.context.transmit_tx.send(text.clone()).is_err() {
+                        return Err(io::Error::other("decoder thread terminated"));
+                    }
+                    // A `//` message is kept as typed so it can be edited and sent again.
+                    if self.input.trim().starts_with("//") {
+                        self.history.record(self.input.trim().to_owned());
+                    } else {
+                        self.history.record(text);
+                    }
+                    self.clear_input();
+                    None
+                }
+            }
+        };
+        self.show(error)
+    }
 }
 
 /// Read keys until `done` or `stop`; restores the terminal on exit.
 pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
-    let Context {
-        frequency,
-        noise_filter,
-        done,
-        stop,
-        display,
-        busy,
-        abort,
-        transmit_tx,
-        max_frequency,
-        macros,
-    } = context;
-    // Redraw the input line, if there is a screen.
-    let show = |input: &str, cursor: usize, error: Option<String>| -> io::Result<()> {
-        if let Some(display) = &display {
-            lock_display(display)?.input(input, cursor, error)?;
-        }
-        Ok(())
-    };
+    let done = context.done.clone();
+    let stop = context.stop.clone();
+    let notice = context.startup_notice.clone();
+    let mut keys = Keys::new(context);
     let result = (|| {
-        let mut input = String::new();
-        let mut cursor = 0usize;
-        let mut history = tuning::TransmissionHistory::default();
-        show(&input, cursor, None)?;
+        keys.show(notice)?;
         while !done.is_requested() && !stop.is_requested() {
             for key in keyboard.read_keys()? {
-                match key {
-                    tuning::Key::Tune(delta) => {
-                        let current = f64::from_bits(frequency.load(Ordering::Relaxed));
-                        let next = tuning::adjust_frequency(current, delta, max_frequency);
-                        if next != current {
-                            frequency.store(next.to_bits(), Ordering::Relaxed);
-                            if let Some(display) = &display {
-                                lock_display(display)?.frequency(next)?;
-                            } else {
-                                writeln!(io::stderr().lock(), "\nFrequency: {next} Hz")?;
-                            }
-                        }
-                    }
-                    tuning::Key::ToggleNoise => {
-                        let enabled = !noise_filter.load(Ordering::Relaxed);
-                        noise_filter.store(enabled, Ordering::Relaxed);
-                        if let Some(display) = &display {
-                            lock_display(display)?.noise_filter(enabled)?;
-                        } else {
-                            writeln!(
-                                io::stderr().lock(),
-                                "\nNoise filter: {}",
-                                if enabled { "ON" } else { "OFF" }
-                            )?;
-                        }
-                    }
-                    tuning::Key::PreviousTransmission | tuning::Key::NextTransmission => {
-                        let previous_input = input.clone();
-                        match key {
-                            tuning::Key::PreviousTransmission => history.previous(&mut input),
-                            tuning::Key::NextTransmission => history.next(&mut input),
-                            _ => unreachable!(),
-                        }
-                        if input != previous_input {
-                            cursor = input.len();
-                        }
-                        show(&input, cursor, None)?;
-                    }
-                    tuning::Key::CursorLeft | tuning::Key::CursorRight => {
-                        cursor = match key {
-                            tuning::Key::CursorLeft => cursor.saturating_sub(1),
-                            tuning::Key::CursorRight => (cursor + 1).min(input.len()),
-                            _ => unreachable!(),
-                        };
-                        show(&input, cursor, None)?;
-                    }
-                    tuning::Key::Character(character) => {
-                        let error = if input.len() < 512 {
-                            input.insert(cursor, character);
-                            cursor += 1;
-                            None
-                        } else {
-                            Some("Massimo 512 caratteri".into())
-                        };
-                        show(&input, cursor, error)?;
-                    }
-                    tuning::Key::Escape => {
-                        // Stop a transmission in progress; otherwise clear the
-                        // text typed in the transmit bar.
-                        if busy.load(Ordering::SeqCst) {
-                            abort.request();
-                        } else if !input.is_empty() {
-                            input.clear();
-                            cursor = 0;
-                            history.reset();
-                            show(&input, cursor, None)?;
-                        }
-                    }
-                    tuning::Key::Macro(number) => {
-                        let error = match &macros[usize::from(number) - 1] {
-                            None => Some(format!("Macro F{number} is not defined")),
-                            Some(text) if input.len() + text.len() > 512 => {
-                                Some("Massimo 512 caratteri".into())
-                            }
-                            Some(text) => {
-                                input.insert_str(cursor, text);
-                                cursor += text.len();
-                                None
-                            }
-                        };
-                        show(&input, cursor, error)?;
-                    }
-                    tuning::Key::InvalidInput => {
-                        if let Some(display) = &display {
-                            lock_display(display)?.input(
-                                &input,
-                                cursor,
-                                Some("Use only ASCII Morse characters".into()),
-                            )?;
-                        }
-                    }
-                    tuning::Key::Backspace => {
-                        if cursor > 0 {
-                            cursor -= 1;
-                            input.remove(cursor);
-                        }
-                        show(&input, cursor, None)?;
-                    }
-                    tuning::Key::Enter => {
-                        let submission = tuning::parse_submission(&input);
-                        if let tuning::Submission::Command(command) = submission {
-                            input.clear();
-                            cursor = 0;
-                            if let Some(display) = &display {
-                                let mut display = lock_display(display)?;
-                                display.screen_command(command);
-                                display.input(&input, cursor, None)?;
-                            }
-                            continue;
-                        }
-                        let text = match submission {
-                            tuning::Submission::Transmit(text) => text,
-                            tuning::Submission::UnknownCommand => {
-                                if let Some(display) = &display {
-                                    lock_display(display)?.input(
-                                        &input,
-                                        cursor,
-                                        Some("Unknown command: /HELP".into()),
-                                    )?;
-                                }
-                                continue;
-                            }
-                            tuning::Submission::Command(_) => unreachable!(),
-                        };
-                        let error = match transmit::normalize(text) {
-                            Err(error) => Some(error),
-                            Ok(text) => {
-                                if busy
-                                    .compare_exchange(
-                                        false,
-                                        true,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    )
-                                    .is_err()
-                                {
-                                    Some("Transmission already in progress".into())
-                                } else {
-                                    abort.clear();
-                                    if transmit_tx.send(text.clone()).is_err() {
-                                        return Err(io::Error::other("decoder thread terminated"));
-                                    }
-                                    if input.trim().starts_with("//") {
-                                        history.record(input.trim().to_owned());
-                                    } else {
-                                        history.record(text);
-                                    }
-                                    input.clear();
-                                    cursor = 0;
-                                    None
-                                }
-                            }
-                        };
-                        show(&input, cursor, error)?;
-                    }
-                }
+                keys.handle(key)?;
             }
         }
         Ok(())

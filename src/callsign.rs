@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
-const URL: &str = "https://www.country-files.com/cty/cty_wt_mod.dat";
+pub const DEFAULT_URL: &str = "https://www.country-files.com/cty/cty_wt_mod.dat";
 const MAX_FILE: u64 = 5_000_000;
 const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
@@ -221,7 +221,7 @@ pub fn cache_path() -> io::Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(base)
     };
-    Ok(base.join("cwcli").join("cty_wt_mod.dat"))
+    Ok(base.join("cwvista").join("cty_wt_mod.dat"))
 }
 
 pub fn cache_information(path: &Path) -> [String; 2] {
@@ -301,8 +301,8 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-fn download(path: &Path, stop: &Shutdown) -> Result<Database, String> {
-    download_from(URL, path, stop)
+fn download(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, String> {
+    download_from(url, path, stop)
 }
 
 fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, String> {
@@ -357,6 +357,7 @@ fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, St
 }
 
 pub fn start(
+    url: String,
     stop: Shutdown,
     mut update: impl FnMut(Result<Database, String>) + Send + 'static,
 ) -> JoinHandle<()> {
@@ -385,7 +386,7 @@ pub fn start(
                     .and_then(|modified| SystemTime::now().duration_since(modified).ok())
                     .is_some_and(|age| age < MAX_AGE);
             if !fresh && !stop.is_requested() {
-                match download(&path, &stop) {
+                match download(&url, &path, &stop) {
                     Ok(db) => {
                         valid = true;
                         update(Ok(db));
@@ -584,7 +585,7 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
     #[test]
     #[ignore = "requires Internet access to the public CTY database"]
     fn downloads_public_database_over_https() {
-        let data = fetch(URL).unwrap();
+        let data = fetch(DEFAULT_URL).unwrap();
         let db = Database::parse(std::str::from_utf8(&data).unwrap()).unwrap();
         assert!(db.lookup("IZ1XYZ").is_some());
     }

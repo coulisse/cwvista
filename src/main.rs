@@ -6,6 +6,7 @@ mod decoder;
 mod keyboard;
 mod output;
 mod rig;
+mod settings;
 mod shutdown;
 mod terminal;
 mod transmit;
@@ -20,7 +21,7 @@ use output::{
 };
 use shutdown::Shutdown;
 use std::fs::OpenOptions;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -28,7 +29,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
+/// The corrector, and why it is switched off when Ollama cannot be used.
+fn build_corrector(config: &Config) -> io::Result<(Option<Corrector>, Option<String>)> {
     let model = config.ollama_model.clone();
     let port = config.ollama_port;
     let prompt = if config.ollama {
@@ -68,19 +70,19 @@ fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
                 })
         })
         .transpose()?;
-    let corrector = if let Some(prompt) = prompt {
-        let mut corrector = Corrector::new(port, model, prompt, debug_log);
-        match check_ollama(&mut corrector) {
-            Ok(()) => Some(corrector),
-            Err(message) => {
-                eprintln!("cwvista: {message}; AI correction disabled, continuing without it");
-                None
-            }
-        }
-    } else {
-        None
+    let Some(prompt) = prompt else {
+        return Ok((None, None));
     };
-    Ok(corrector)
+    let mut corrector = Corrector::new(port, model, prompt, debug_log);
+    match check_ollama(&mut corrector) {
+        Ok(()) => Ok((Some(corrector), None)),
+        Err(message) => Ok((
+            None,
+            Some(format!(
+                "{message}; AI correction disabled, continuing without it"
+            )),
+        )),
+    }
 }
 
 fn rig_monitor(
@@ -168,7 +170,6 @@ fn run_output(
     output_display: Option<Arc<Mutex<terminal::Display>>>,
     output_wpm: Arc<AtomicU32>,
     corrector: Option<Corrector>,
-    status: bool,
     output_stop: Shutdown,
 ) -> io::Result<()> {
     let finish_display = output_display.clone();
@@ -178,7 +179,6 @@ fn run_output(
             output_display,
             output_wpm,
             corrector,
-            status,
             output_stop.clone(),
         )
     } else {
@@ -218,7 +218,6 @@ fn run_meter(
     level_rx: Receiver<(f64, bool, Option<ToneOffset>)>,
     display: Option<Arc<Mutex<terminal::Display>>>,
     meter_wpm: Arc<AtomicU32>,
-    status: bool,
 ) -> io::Result<()> {
     let mut last_update = Instant::now() - Duration::from_secs(1);
     let mut window_peak = 0.0_f64;
@@ -236,8 +235,7 @@ fn run_meter(
             signal.record(Instant::now(), level);
         }
         let interval = if display.is_some() { 100 } else { 250 };
-        if (status || display.is_some()) && last_update.elapsed() >= Duration::from_millis(interval)
-        {
+        if last_update.elapsed() >= Duration::from_millis(interval) {
             if let Some(display) = &display {
                 lock_display(display)?.level(
                     level,
@@ -266,19 +264,21 @@ fn run_meter(
 }
 
 fn run(config: Config) -> io::Result<()> {
+    let config = if config.needs_setup {
+        settings::first_run(config)?
+    } else {
+        config
+    };
     let rig = config.rigctld.map(rig::Rig::new);
     let radio_frequency = rig.as_ref().map(rig::Rig::frequency).transpose()?;
-    let status = config.status;
-    let corrector = build_corrector(&config)?;
+    let (corrector, ai_warning) = build_corrector(&config)?;
     let ollama = corrector.is_some();
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<OutputEvent>(128);
     let (level_tx, level_rx) = mpsc::sync_channel::<(f64, bool, Option<ToneOffset>)>(32);
     let wpm = Arc::new(AtomicU32::new(config.wpm.round() as u32));
     let output_wpm = Arc::clone(&wpm);
-    let interactive = !config.stdin && io::stdin().is_terminal() && terminal::shared_terminal();
-    let display = if (status || ollama || config.callsigns || interactive)
-        && terminal::shared_terminal()
-    {
+    let interactive = !config.stdin && config::interactive_terminal();
+    let display = if terminal::shared_terminal() {
         if interactive {
             // The animation is only decoration: ignore terminal errors.
             let _ = terminal::splash(&config.output_device, config.frequency);
@@ -288,13 +288,13 @@ fn run(config: Config) -> io::Result<()> {
         if rig.is_some() {
             display.set_radio_frequency(radio_frequency);
         }
-        if config.callsigns {
+        if config.check_callsign {
             display.enable_callsigns();
         }
         Some(Arc::new(Mutex::new(display)))
     } else {
-        if config.callsigns {
-            eprintln!("cwvista: --callsigns requires stdout and stderr on the same terminal; recognition disabled");
+        if config.check_callsign {
+            eprintln!("cwvista: check-callsign requires stdout and stderr on the same terminal; recognition disabled");
         }
         None
     };
@@ -325,23 +325,36 @@ fn run(config: Config) -> io::Result<()> {
             lock_display(display)?.enable_input();
         }
     }
-    let callsign_thread = if config.callsigns {
+    // Without a screen, or without a keyboard thread to show it, print the warning.
+    let startup_notice = match (&display, keyboard.is_some(), ai_warning) {
+        (Some(_), true, warning) => warning,
+        (_, _, Some(warning)) => {
+            eprintln!("cwvista: {warning}");
+            None
+        }
+        _ => None,
+    };
+    let callsign_thread = if config.check_callsign {
         display.as_ref().map(|display| {
             let display = Arc::clone(display);
-            callsign::start(keyboard_done.clone(), move |result| {
-                match lock_display(&display) {
+            callsign::start(
+                config.cty_url.clone(),
+                keyboard_done.clone(),
+                move |result| match lock_display(&display) {
                     Ok(mut display) => {
                         if let Err(error) = display.callsign_database(result) {
                             eprintln!("cwvista: CTY display error: {error}");
                         }
                     }
                     Err(error) => eprintln!("cwvista: CTY: {error}"),
-                }
-            })
+                },
+            )
         })
     } else {
         None
     };
+    let farewell = Arc::new(AtomicBool::new(false));
+    let mycallsign = config.mycallsign.clone();
     let keyboard_thread = keyboard.map(|keyboard| {
         let context = keyboard::Context {
             frequency: Arc::clone(&frequency),
@@ -354,6 +367,9 @@ fn run(config: Config) -> io::Result<()> {
             transmit_tx: transmit_tx.clone(),
             max_frequency: config.rate as f64 / 4.0,
             macros: config.macro_texts.clone(),
+            config: config.clone(),
+            farewell: Arc::clone(&farewell),
+            startup_notice: startup_notice.clone(),
         };
         thread::spawn(move || keyboard::run(keyboard, context))
     });
@@ -364,12 +380,11 @@ fn run(config: Config) -> io::Result<()> {
             output_display,
             output_wpm,
             corrector,
-            status,
             output_stop,
         )
     });
     let meter_wpm = Arc::clone(&wpm);
-    let meter = thread::spawn(move || run_meter(level_rx, display, meter_wpm, status));
+    let meter = thread::spawn(move || run_meter(level_rx, display, meter_wpm));
     let transmission = keyboard_thread.as_ref().map(|_| Transmission {
         requests: transmit_rx,
         busy: transmit_busy,
@@ -415,6 +430,13 @@ fn run(config: Config) -> io::Result<()> {
     let meter_result = meter
         .join()
         .map_err(|_| io::Error::other("level thread interrupted"))?;
+    if farewell.load(Ordering::SeqCst) {
+        // After /QUIT, leave a greeting below the screen.
+        let greeting = mycallsign
+            .as_deref()
+            .map_or_else(|| "73".to_owned(), |call| format!("73 de {call}"));
+        let _ = writeln!(io::stdout().lock(), "\r\n{greeting}");
+    }
     output_result?;
     keyboard_result?;
     processing_result?;
@@ -475,8 +497,8 @@ mod tests {
             frequency: 600.0,
             threshold: 0.01,
             wpm,
-            status: false,
-            callsigns: false,
+            _status: None,
+            check_callsign: false,
             mycallsign: None,
             ollama: false,
             ollama_model: String::new(),
@@ -484,8 +506,11 @@ mod tests {
             ollama_prompt: PathBuf::new(),
             ollama_debug: None,
             rigctld: None,
+            cty_url: callsign::DEFAULT_URL.into(),
             macros: Default::default(),
             macro_texts: Default::default(),
+            path: None,
+            needs_setup: false,
         }
     }
 

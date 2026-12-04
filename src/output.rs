@@ -230,7 +230,6 @@ pub fn window_bounds(text: &str, flush: bool) -> Option<(usize, usize)> {
 pub fn report_ollama_status(
     status: Status,
     display: &Option<DisplayHandle>,
-    log_status: bool,
     error_detail: Option<&str>,
 ) -> io::Result<()> {
     if let Some(display) = display {
@@ -247,7 +246,7 @@ pub fn report_ollama_status(
         )
     } else if let Some(error) = error_detail {
         writeln!(io::stderr().lock(), "cwvista: {error}; original text kept")
-    } else if log_status && status.phase == Phase::Working {
+    } else if status.phase == Phase::Working {
         writeln!(io::stderr().lock(), "AI: processing")
     } else {
         Ok(())
@@ -259,7 +258,6 @@ pub fn correcting_output(
     display: Option<DisplayHandle>,
     wpm: Arc<AtomicU32>,
     mut corrector: Corrector,
-    log_status: bool,
     stop: Shutdown,
 ) -> io::Result<()> {
     let (jobs, job_rx) = mpsc::channel::<Job>();
@@ -267,7 +265,7 @@ pub fn correcting_output(
     let worker_display = display.clone();
     let worker = thread::spawn(move || {
         let mut status = Status::new();
-        if let Err(error) = report_ollama_status(status, &worker_display, log_status, None) {
+        if let Err(error) = report_ollama_status(status, &worker_display, None) {
             let _ = reply_tx.send(Err(error));
             return;
         }
@@ -279,7 +277,6 @@ pub fn correcting_output(
                 if let Err(error) = report_ollama_status(
                     status,
                     &worker_display,
-                    log_status,
                     Some("Ollama too slow: correction skipped"),
                 ) {
                     let _ = reply_tx.send(Err(error));
@@ -288,8 +285,7 @@ pub fn correcting_output(
             }
             if is_request {
                 status.phase = Phase::Working;
-                if let Err(error) = report_ollama_status(status, &worker_display, log_status, None)
-                {
+                if let Err(error) = report_ollama_status(status, &worker_display, None) {
                     let _ = reply_tx.send(Err(error));
                     break;
                 }
@@ -311,9 +307,7 @@ pub fn correcting_output(
                     }
                     Err(_) => status.phase = Phase::Error,
                 }
-                if let Err(error) =
-                    report_ollama_status(status, &worker_display, log_status, error_detail)
-                {
+                if let Err(error) = report_ollama_status(status, &worker_display, error_detail) {
                     reply = Err(error);
                 }
             }

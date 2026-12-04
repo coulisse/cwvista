@@ -15,6 +15,73 @@ fn debug_path() -> std::path::PathBuf {
     ))
 }
 
+/// The command line used to accept every setting as an option. These tests still
+/// describe their setup that way; it is turned into a temporary TOML file here.
+struct Legacy {
+    command: Command,
+    config: Option<std::path::PathBuf>,
+}
+
+impl std::ops::Deref for Legacy {
+    type Target = Command;
+    fn deref(&self) -> &Command {
+        &self.command
+    }
+}
+
+impl std::ops::DerefMut for Legacy {
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+}
+
+impl Drop for Legacy {
+    fn drop(&mut self) {
+        if let Some(path) = &self.config {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn legacy(args: &[&str]) -> Legacy {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cwvista"));
+    if args.is_empty() || args.iter().any(|arg| matches!(*arg, "--config" | "--help")) {
+        command.args(args);
+        return Legacy {
+            command,
+            config: None,
+        };
+    }
+    let mut toml = String::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--stdin" => toml.push_str("stdin = true\n"),
+            "--status" => {}
+            "--callsigns" => toml.push_str("check-callsign = true\n"),
+            "--ollama" => toml.push_str("ollama = true\n"),
+            option => {
+                index += 1;
+                let value = args[index];
+                let name = &option[2..];
+                if ["rate", "frequency", "threshold", "wpm", "ollama-port"].contains(&name) {
+                    toml.push_str(&format!("{name} = {value}\n"));
+                } else {
+                    toml.push_str(&format!("{name} = '{value}'\n"));
+                }
+            }
+        }
+        index += 1;
+    }
+    let path = debug_path().with_extension("toml");
+    std::fs::write(&path, toml).unwrap();
+    command.args(["--config", path.to_str().unwrap()]);
+    Legacy {
+        command,
+        config: Some(path),
+    }
+}
+
 fn audio(rate: u32, wpm: f64) -> Vec<u8> {
     let dot = (rate as f64 * 1.2 / wpm).round() as usize;
     let mut pcm = Vec::new();
@@ -165,8 +232,8 @@ fn decoder_tracks_speed_changes_between_words() {
 }
 
 fn run_with_input(args: &[&str], input: &[u8]) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(args)
+    let mut command = legacy(args);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -209,7 +276,7 @@ fn status_does_not_change_decoded_output() {
 fn rigctld_connection_errors_are_reported() {
     let output = run_with_input(&["--stdin", "--rigctld", "not-an-address"], &[]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--rigctld"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rigctld"));
 }
 
 #[test]
@@ -217,24 +284,18 @@ fn rejects_truncated_pcm_and_invalid_options() {
     let output = run_with_input(&["--stdin"], &[0]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("sample truncated"));
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(["--frequency", "NaN"])
-        .output()
-        .unwrap();
+    let output = legacy(&["--frequency", "NaN"]).output().unwrap();
     assert!(!output.status.success());
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(["--output-device", ""])
-        .output()
-        .unwrap();
+    let output = legacy(&["--output-device", ""]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--output-device"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("output-device"));
     let output = run_with_input(&["--stdin", "--output-device", "null"], &audio(8000, 20.0));
     assert!(output.status.success());
     assert_eq!(output.stdout, b"SOS SOS");
     for callsign in ["", "NOTACALL", "IZ1AAA/P", "IZ 1AAA"] {
         let output = run_with_input(&["--stdin", "--mycallsign", callsign], &[]);
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--mycallsign"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("mycallsign"));
     }
     let output = run_with_input(&["--stdin", "--mycallsign", "iz1aaa"], &audio(8000, 20.0));
     assert!(output.status.success());
@@ -249,27 +310,12 @@ fn help_lists_every_supported_option() {
         .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    for option in [
-        "--config",
-        "--device",
-        "--output-device",
-        "--stdin",
-        "--rate",
-        "--frequency",
-        "--threshold",
-        "--wpm",
-        "--rigctld",
-        "--status",
-        "--callsigns",
-        "--mycallsign",
-        "--ollama",
-        "--ollama-model",
-        "--ollama-port",
-        "--ollama-prompt",
-        "--ollama-debug",
-        "-h, --help",
-    ] {
+    for option in ["--config", "--help", "cwvista.toml", "/settings"] {
         assert!(help.contains(option), "missing {option}");
+    }
+    // Everything else moved into the configuration file.
+    for removed in ["--device", "--rate", "--stdin", "--ollama"] {
+        assert!(!help.contains(removed), "{removed} should be gone");
     }
 }
 
@@ -330,6 +376,25 @@ fn config_cannot_be_combined_with_any_argument() {
 }
 
 #[test]
+fn only_config_and_help_are_command_line_options() {
+    for args in [
+        ["--frequency", "600"],
+        ["--stdin", "--status"],
+        ["extra", ""],
+    ] {
+        let args: Vec<&str> = args.iter().copied().filter(|arg| !arg.is_empty()).collect();
+        let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("unknown option"), "{error}");
+        assert!(error.contains("only --config FILE and --help"), "{error}");
+    }
+}
+
+#[test]
 fn config_rejects_bad_files_and_invalid_values() {
     let missing_path = debug_path().with_extension("toml");
     let missing = run_with_input(&["--config", missing_path.to_str().unwrap()], &[]);
@@ -338,10 +403,13 @@ fn config_rejects_bad_files_and_invalid_values() {
     for (contents, expected) in [
         ("unknown-option = true\n", "unknown field"),
         ("stdin = 'true'\n", "invalid type"),
-        ("rate = 7000\n", "--rate"),
-        ("frequency = 3000\n", "--frequency"),
-        ("mycallsign = 'NOTACALL'\n", "--mycallsign"),
-        ("ollama-debug = 'debug.log'\n", "--ollama-debug"),
+        ("rate = 7000\n", "rate must be"),
+        ("frequency = 3000\n", "frequency must be"),
+        ("mycallsign = 'NOTACALL'\n", "mycallsign"),
+        (
+            "ollama-debug = 'debug.log'\n",
+            "ollama-debug requires ollama",
+        ),
         ("rigctld = 'not-an-address'\n", "invalid"),
         ("stdin = true\nstdin = false\n", "duplicate key"),
     ] {
@@ -482,18 +550,17 @@ fn missing_model_disables_ai_and_continues() {
         .unwrap();
         body
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args([
-            "--stdin",
-            "--ollama",
-            "--ollama-model",
-            "qwen3:8b",
-            "--ollama-port",
-            &port.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = legacy(&[
+        "--stdin",
+        "--ollama",
+        "--ollama-model",
+        "qwen3:8b",
+        "--ollama-port",
+        &port.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
     let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
     assert_eq!(request["model"], "qwen3:8b");
     assert!(output.status.success());
@@ -510,8 +577,7 @@ fn unavailable_ollama_is_distinguished_from_missing_model() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+    let output = legacy(&["--stdin", "--ollama", "--ollama-port", &port.to_string()])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -551,8 +617,7 @@ fn invalid_preflight_responses_are_not_reported_as_missing_models() {
             )
             .unwrap();
         });
-        let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-            .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+        let output = legacy(&["--stdin", "--ollama", "--ollama-port", &port.to_string()])
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -582,7 +647,7 @@ fn ollama_corrects_decoded_audio_instead_of_printing_raw_text() {
     );
     let body: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
     assert_eq!(body["prompt"], "SOS SOS");
-    assert_eq!(body["model"], "qwen2.5:0.5b");
+    assert_eq!(body["model"], "qwen2.5:7b");
     assert_eq!(body["options"]["temperature"], 0);
     assert_eq!(body["options"]["top_p"], 0.1);
     assert_eq!(body["options"]["repeat_penalty"], 1.2);
@@ -685,8 +750,8 @@ fn short_block_is_sent_after_inactivity_before_eof() {
         "200 OK",
         r#"{"response":"SOS SOS","done":true,"done_reason":"stop"}"#,
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+    let mut command = legacy(&["--stdin", "--ollama", "--ollama-port", &port.to_string()]);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -922,13 +987,15 @@ fn ollama_failure_and_recovery_update_terminal_indicator() {
     );
     let mut master = unsafe { File::from_raw_fd(master) };
     let slave = unsafe { File::from_raw_fd(slave) };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(["--stdin", "--ollama", "--ollama-port", &port.to_string()])
+    let mut command = legacy(&["--stdin", "--ollama", "--ollama-port", &port.to_string()]);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave))
         .spawn()
         .unwrap();
+    // The command still owns the terminal's slave side: replace it so the reader sees EOF.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
     let reader = thread::spawn(move || {
         let mut output = Vec::new();
         let result = master.read_to_end(&mut output);
@@ -982,14 +1049,13 @@ fn ollama_uses_the_selected_prompt_file() {
 
 #[test]
 fn missing_prompt_is_reported_before_capture() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args([
-            "--ollama",
-            "--ollama-prompt",
-            "/nonexistent-cwvista-prompt.md",
-        ])
-        .output()
-        .unwrap();
+    let output = legacy(&[
+        "--ollama",
+        "--ollama-prompt",
+        "/nonexistent-cwvista-prompt.md",
+    ])
+    .output()
+    .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read the prompt"));
 }
@@ -1167,20 +1233,16 @@ fn assert_rejected_response_recovers(first_response: &'static str, warning: &str
 
 #[test]
 fn debug_log_requires_ollama_and_a_writable_path() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args(["--ollama-debug", "unused.log"])
-        .output()
-        .unwrap();
+    let output = legacy(&["--ollama-debug", "unused.log"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--ollama-debug requires --ollama"));
-    let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
-        .args([
-            "--ollama",
-            "--ollama-debug",
-            "/nonexistent-cwvista-dir/debug.log",
-        ])
-        .output()
-        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ollama-debug requires ollama"));
+    let output = legacy(&[
+        "--ollama",
+        "--ollama-debug",
+        "/nonexistent-cwvista-dir/debug.log",
+    ])
+    .output()
+    .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open the Ollama log"));
 }

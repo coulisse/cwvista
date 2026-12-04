@@ -36,7 +36,7 @@ struct ArrowParser {
     number: u32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Key {
     Tune(i32),
     CursorLeft,
@@ -51,6 +51,8 @@ pub enum Key {
     Character(char),
     Backspace,
     Enter,
+    /// Completes a command suggestion.
+    Tab,
     InvalidInput,
 }
 
@@ -61,6 +63,8 @@ pub enum ScreenCommand {
     ClearAudio,
     Redraw,
     Help,
+    Settings,
+    Quit,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +72,35 @@ pub enum Submission<'a> {
     Command(ScreenCommand),
     Transmit(&'a str),
     UnknownCommand,
+}
+
+/// Commands typed in the TX bar, with a short description each.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/clear", "Clear RX/TX text"),
+    ("/clear calls", "Clear the recent callsigns"),
+    ("/clear audio", "Clear the audio graph"),
+    ("/redraw", "Redraw the screen"),
+    ("/settings", "Edit the configuration file"),
+    ("/help", "Show the list of commands"),
+    ("/quit", "Say 73 and exit"),
+];
+
+/// Commands that start with what has been typed (a lone `/` lists them all).
+pub fn suggestions(input: &str) -> Vec<(&'static str, &'static str)> {
+    if !input.starts_with('/') || input.starts_with("//") {
+        return Vec::new();
+    }
+    let typed = input.to_ascii_lowercase();
+    let matches: Vec<_> = COMMANDS
+        .iter()
+        .copied()
+        .filter(|(command, _)| command.starts_with(&typed))
+        .collect();
+    // Nothing left to complete when the only match is already typed in full.
+    if matches.len() == 1 && matches[0].0 == typed {
+        return Vec::new();
+    }
+    matches
 }
 
 pub fn parse_submission(input: &str) -> Submission<'_> {
@@ -96,6 +129,10 @@ pub fn parse_submission(input: &str) -> Submission<'_> {
         ScreenCommand::Redraw
     } else if matches(&["/HELP"]) {
         ScreenCommand::Help
+    } else if matches(&["/QUIT"]) || matches(&["/EXIT"]) {
+        ScreenCommand::Quit
+    } else if matches(&["/SETTINGS"]) {
+        ScreenCommand::Settings
     } else {
         return Submission::UnknownCommand;
     };
@@ -151,6 +188,7 @@ impl ArrowParser {
             (2..=5, 0x20..=0x3f) => self.state = 5,
             (0, 0x0e) => return Some(Key::ToggleNoise),
             (0, b'\r' | b'\n') => return Some(Key::Enter),
+            (0, b'\t') => return Some(Key::Tab),
             (0, 0x08 | 0x7f) => return Some(Key::Backspace),
             (0, b' '..=b'~') => return Some(Key::Character(char::from(byte))),
             (0, 0x80..=0xff) => return Some(Key::InvalidInput),
@@ -364,6 +402,9 @@ mod tests {
             ("/CLEAR AUDIO", ScreenCommand::ClearAudio),
             ("/REDRAW", ScreenCommand::Redraw),
             ("/HELP", ScreenCommand::Help),
+            ("/quit", ScreenCommand::Quit),
+            ("/EXIT", ScreenCommand::Quit),
+            ("/SETTINGS", ScreenCommand::Settings),
         ] {
             assert_eq!(parse_submission(input), Submission::Command(command));
         }
@@ -422,6 +463,30 @@ mod tests {
         history.previous(&mut input);
         history.next(&mut input);
         assert_eq!(input, "");
+    }
+
+    #[test]
+    fn suggestions_follow_what_is_typed() {
+        assert_eq!(suggestions("/").len(), COMMANDS.len());
+        assert_eq!(
+            suggestions("/se"),
+            vec![("/settings", "Edit the configuration file")]
+        );
+        let clear: Vec<_> = suggestions("/clear").iter().map(|c| c.0).collect();
+        assert_eq!(clear, ["/clear", "/clear calls", "/clear audio"]);
+        assert_eq!(suggestions("/clear a").len(), 1);
+        // Nothing to complete, or not a command at all.
+        assert!(suggestions("/QUIT").is_empty() && suggestions("/quit").is_empty());
+        assert!(suggestions("/nothing").is_empty());
+        assert!(suggestions("//CQ").is_empty());
+        assert!(suggestions("CQ TEST").is_empty());
+        assert!(suggestions("").is_empty());
+    }
+
+    #[test]
+    fn tab_is_a_key() {
+        let mut parser = ArrowParser::default();
+        assert_eq!(parser.feed(b'\t'), Some(Key::Tab));
     }
 
     #[test]
