@@ -224,7 +224,8 @@ text; the corrections are applied to the screen later.
 
 **Esc** stops the transmission in progress (with a radio it also sends
 `stop_morse`, so the keyer is emptied). cwvista keeps running and goes back to
-receiving. Without a transmission, Esc does nothing.
+receiving. Without a transmission, Esc clears the text typed in the transmit
+bar.
 
 **While transmitting**, reception is paused, so anything received in the
 meantime is lost. Transmit is unavailable with `--stdin` or redirected output.

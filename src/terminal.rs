@@ -466,7 +466,7 @@ impl Display {
                 "/HELP        Show this help",
                 "//text       Transmit /text",
                 "F1..F12      Insert a macro (see [macros] in the config)",
-                "Esc          Stop the transmission in progress",
+                "Esc          Stop the transmission, or clear the TX bar",
             ].iter().take(height).enumerate() {
                 write!(output, "\x1b[{};1H", graph_rows + info_rows + separator_rows + 2 + index)?;
                 StatusLine::new(output, width).write(text, style::LABEL)?;

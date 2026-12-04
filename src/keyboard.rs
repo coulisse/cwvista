@@ -115,9 +115,15 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                         show(&input, cursor, error)?;
                     }
                     tuning::Key::Escape => {
-                        // Stop a transmission in progress; otherwise Esc does nothing.
+                        // Stop a transmission in progress; otherwise clear the
+                        // text typed in the transmit bar.
                         if busy.load(Ordering::SeqCst) {
                             abort.request();
+                        } else if !input.is_empty() {
+                            input.clear();
+                            cursor = 0;
+                            history.reset();
+                            show(&input, cursor, None)?;
                         }
                     }
                     tuning::Key::Macro(number) => {

@@ -175,6 +175,11 @@ impl TransmissionHistory {
         self.browsing = None;
     }
 
+    /// Forget the draft saved while browsing (the input line was discarded).
+    pub fn reset(&mut self) {
+        self.browsing = None;
+    }
+
     pub fn previous(&mut self, input: &mut String) {
         if self.sent.is_empty() {
             return;
@@ -392,6 +397,22 @@ mod tests {
     fn tuning_stays_within_detector_limits() {
         assert_eq!(adjust_frequency(100.0, -50, 2000.0), 100.0);
         assert_eq!(adjust_frequency(1980.0, 50, 2000.0), 2000.0);
+    }
+
+    #[test]
+    fn reset_drops_the_draft_saved_while_browsing() {
+        let mut history = TransmissionHistory::default();
+        history.record("CQ".into());
+        let mut input = "draft".to_owned();
+        history.previous(&mut input);
+        assert_eq!(input, "CQ");
+        history.reset();
+        input.clear();
+        history.next(&mut input);
+        assert_eq!(input, "");
+        history.previous(&mut input);
+        history.next(&mut input);
+        assert_eq!(input, "");
     }
 
     #[test]
