@@ -77,7 +77,7 @@ pub fn normalize(text: &str) -> Result<String, String> {
         } else {
             let c = c.to_ascii_uppercase();
             if morse(c).is_none() {
-                return Err(format!("Carattere Morse non supportato: {c:?}"));
+                return Err(format!("Unsupported Morse character: {c:?}"));
             }
             if space {
                 result.push(' ');
@@ -87,7 +87,7 @@ pub fn normalize(text: &str) -> Result<String, String> {
         }
     }
     if result.is_empty() {
-        Err("Il testo Morse è vuoto".into())
+        Err("The Morse text is empty".into())
     } else {
         Ok(result)
     }
@@ -188,7 +188,7 @@ impl Drop for Player {
 
 /// The error reported when a transmission is stopped on request.
 pub fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "trasmissione interrotta")
+    io::Error::new(io::ErrorKind::Interrupted, "transmission interrupted")
 }
 
 fn stopped(stop: &AtomicBool) -> io::Result<()> {
@@ -200,7 +200,7 @@ fn stopped(stop: &AtomicBool) -> io::Result<()> {
 }
 
 fn status_error(status: ExitStatus) -> io::Error {
-    io::Error::other(format!("aplay terminato con {status}"))
+    io::Error::other(format!("aplay exited with {status}"))
 }
 
 fn check_player(player: &mut Player, stop: &AtomicBool) -> io::Result<()> {
@@ -244,7 +244,7 @@ pub fn transmit(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "parametri audio Morse non validi",
+            "invalid Morse audio parameters",
         ));
     }
     stopped(stop)?;
@@ -309,7 +309,7 @@ pub fn transmit(
                     Ok(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,
-                            "aplay non accetta dati",
+                            "aplay does not accept data",
                         ))
                     }
                     Ok(n) => written += n,

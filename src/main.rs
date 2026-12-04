@@ -36,7 +36,7 @@ fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
             io::Error::new(
                 error.kind(),
                 format!(
-                    "impossibile leggere il prompt {}: {error}",
+                    "cannot read the prompt {}: {error}",
                     config.ollama_prompt.display()
                 ),
             )
@@ -44,7 +44,7 @@ fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
         if prompt.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "il prompt Ollama e vuoto",
+                "the Ollama prompt is empty",
             ));
         }
         Some(prompt)
@@ -63,10 +63,7 @@ fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
                 .map_err(|error| {
                     io::Error::new(
                         error.kind(),
-                        format!(
-                            "impossibile aprire il log Ollama {}: {error}",
-                            path.display()
-                        ),
+                        format!("cannot open the Ollama log {}: {error}", path.display()),
                     )
                 })
         })
@@ -76,7 +73,7 @@ fn build_corrector(config: &Config) -> io::Result<Option<Corrector>> {
         match check_ollama(&mut corrector) {
             Ok(()) => Some(corrector),
             Err(message) => {
-                eprintln!("cwvista: {message}; correzione AI disattivata, si prosegue senza");
+                eprintln!("cwvista: {message}; AI correction disabled, continuing without it");
                 None
             }
         }
@@ -99,7 +96,7 @@ fn rig_monitor(
         if display.is_none() {
             if let Some(value) = last {
                 eprintln!(
-                    "Frequenza radio: {}",
+                    "Radio frequency: {}",
                     terminal::format_radio_frequency(value)
                 );
             }
@@ -115,7 +112,7 @@ fn rig_monitor(
                 Ok(value) => Some(value),
                 Err(error) => {
                     if last.is_some() {
-                        eprintln!("cwvista: lettura frequenza radio fallita: {error}");
+                        eprintln!("cwvista: failed to read radio frequency: {error}");
                     }
                     None
                 }
@@ -132,7 +129,7 @@ fn rig_monitor(
                     }
                     Err(error) => {
                         if !strength_failed {
-                            eprintln!("cwvista: lettura S-meter radio fallita: {error}");
+                            eprintln!("cwvista: failed to read radio S-meter: {error}");
                         }
                         strength_failed = true;
                         terminal::RadioStrength::Unavailable
@@ -148,14 +145,14 @@ fn rig_monitor(
                             display.set_radio_frequency(value);
                             display.set_radio_strength(strength);
                             if let Err(error) = display.redraw() {
-                                eprintln!("cwvista: errore visualizzazione radio: {error}");
+                                eprintln!("cwvista: radio display error: {error}");
                             }
                         }
                         Err(error) => eprintln!("cwvista: radio: {error}"),
                     }
                 } else if let Some(value) = value {
                     eprintln!(
-                        "Frequenza radio: {}",
+                        "Radio frequency: {}",
                         terminal::format_radio_frequency(value)
                     );
                 }
@@ -197,7 +194,7 @@ fn run_output(
                 }
                 OutputEvent::Boundary(ack) => ack
                     .send(())
-                    .map_err(|_| io::Error::other("thread trasmissione terminato")),
+                    .map_err(|_| io::Error::other("transmit thread terminated")),
                 event => transmit_event(event, &output_display),
             };
             if let Err(error) = result {
@@ -254,7 +251,7 @@ fn run_meter(
                 let mut stderr = stderr.lock();
                 writeln!(
                     stderr,
-                    "Livello: {level:.3}  WPM: {:3}",
+                    "Level: {level:.3}  WPM: {:3}",
                     meter_wpm.load(Ordering::Relaxed)
                 )?;
                 stderr.flush()?;
@@ -293,7 +290,7 @@ fn run(config: Config) -> io::Result<()> {
         Some(Arc::new(Mutex::new(display)))
     } else {
         if config.callsigns {
-            eprintln!("cwvista: --callsigns richiede stdout e stderr sullo stesso terminale; riconoscimento disattivato");
+            eprintln!("cwvista: --callsigns richiede stdout e stderr sullo stesso terminale; recognition disabled");
         }
         None
     };
@@ -331,7 +328,7 @@ fn run(config: Config) -> io::Result<()> {
                 match lock_display(&display) {
                     Ok(mut display) => {
                         if let Err(error) = display.callsign_database(result) {
-                            eprintln!("cwvista: errore visualizzazione CTY: {error}");
+                            eprintln!("cwvista: CTY display error: {error}");
                         }
                     }
                     Err(error) => eprintln!("cwvista: CTY: {error}"),
@@ -389,31 +386,31 @@ fn run(config: Config) -> io::Result<()> {
     });
     let processing_result = processing
         .join()
-        .unwrap_or_else(|_| Err(io::Error::other("thread decoder interrotto")));
+        .unwrap_or_else(|_| Err(io::Error::other("decoder thread interrupted")));
     keyboard_done.request();
     if let Some(thread) = rig_thread {
         thread
             .join()
-            .map_err(|_| io::Error::other("thread radio interrotto"))?;
+            .map_err(|_| io::Error::other("radio thread interrupted"))?;
     }
     if let Some(thread) = callsign_thread {
         thread
             .join()
-            .map_err(|_| io::Error::other("thread CTY interrotto"))?;
+            .map_err(|_| io::Error::other("CTY thread interrupted"))?;
     }
     let keyboard_result = match keyboard_thread {
         Some(thread) => thread
             .join()
-            .unwrap_or_else(|_| Err(io::Error::other("thread tastiera interrotto"))),
+            .unwrap_or_else(|_| Err(io::Error::other("keyboard thread interrupted"))),
         None => Ok(()),
     };
     drop(signal_guard);
     let output_result = output
         .join()
-        .map_err(|_| io::Error::other("thread output interrotto"))?;
+        .map_err(|_| io::Error::other("output thread interrupted"))?;
     let meter_result = meter
         .join()
-        .map_err(|_| io::Error::other("thread livello interrotto"))?;
+        .map_err(|_| io::Error::other("level thread interrupted"))?;
     output_result?;
     keyboard_result?;
     processing_result?;
@@ -621,7 +618,7 @@ mod tests {
             .map(|event| match event {
                 OutputEvent::Received(item) => item.character,
                 OutputEvent::Pause => '|',
-                _ => panic!("evento inatteso"),
+                _ => panic!("unexpected event"),
             })
             .collect();
         assert_eq!(events, "E E| E|");
@@ -678,7 +675,7 @@ mod tests {
             .map(|event| match event {
                 OutputEvent::Received(item) => item.character,
                 OutputEvent::Pause => '|',
-                _ => panic!("evento inatteso"),
+                _ => panic!("unexpected event"),
             })
             .collect();
         assert_eq!(events, "E K |E");
@@ -711,7 +708,7 @@ mod tests {
                 .iter()
                 .map(|item| match item {
                     OutputEvent::Received(item) => item.character,
-                    _ => panic!("evento inatteso"),
+                    _ => panic!("unexpected event"),
                 })
                 .collect();
             assert_eq!(result, if retune { "E" } else { "" });
@@ -775,7 +772,7 @@ mod tests {
                     .iter()
                     .map(|item| match item {
                         OutputEvent::Received(item) => item.character,
-                        _ => panic!("evento inatteso"),
+                        _ => panic!("unexpected event"),
                     })
                     .collect::<String>(),
                 "SOS",

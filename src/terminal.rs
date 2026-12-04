@@ -717,13 +717,13 @@ mod tests {
             "ITU 28 · lat 42.0 lon E +12.00 · UTC+1.0"
         )));
         assert!(output.ends_with("CQ \x1b[1;92mIZ1ABC\x1b[0m "));
-        display.callsign_error = Some("download fallito".into());
+        display.callsign_error = Some("download failed".into());
         let mut bytes = Vec::new();
         display.render(&mut bytes, 100, 4).unwrap();
         let output = String::from_utf8(bytes).unwrap();
         assert!(output.contains("CTY! IZ1ABC · Italy"));
         assert!(output.contains("\x1b[1;91mCTY! "));
-        assert!(output.contains("download fallito"));
+        assert!(output.contains("download failed"));
         display.callsign_error = None;
 
         assert!(display.mark_pending(3, 9));
@@ -1699,7 +1699,7 @@ mod tests {
         assert!(output.contains("\x1b[1;32;48;5;237m█\x1b[0m"));
         assert!(output.contains("\x1b[1;95;48;5;237m┃\x1b[0m"));
         assert!(output.contains("\x1b[48;5;237m \x1b[0m"));
-        assert!(!output.contains("Livello:"));
+        assert!(!output.contains("Level:"));
         assert!(output.ends_with("\x1b[2;1HE"));
         assert_eq!(level_meter(2.0, 2.0), "███████████████│");
     }

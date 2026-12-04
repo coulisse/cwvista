@@ -106,7 +106,7 @@ impl Corrector {
         if let Some(log) = &mut self.debug_log {
             writeln!(log, "\n--- {heading} ---\n{content}")
                 .and_then(|_| log.flush())
-                .map_err(|error| io::Error::other(format!("scrittura log Ollama: {error}")))?;
+                .map_err(|error| io::Error::other(format!("writing Ollama log: {error}")))?;
         }
         Ok(())
     }
@@ -126,7 +126,7 @@ impl Corrector {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
                 let body = response.into_string().map_err(|error| {
-                    io::Error::other(format!("lettura risposta Ollama: {error}"))
+                    io::Error::other(format!("reading Ollama response: {error}"))
                 })?;
                 let detail = serde_json::from_str::<Value>(&body)
                     .ok()
@@ -139,30 +139,30 @@ impl Corrector {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!(
-                            "modello Ollama '{}' non installato; installalo con: ollama pull {}",
+                            "Ollama model '{}' is not installed; install it with: ollama pull {}",
                             self.model, self.model
                         ),
                     ));
                 }
                 return Err(io::Error::other(format!(
-                    "verifica modello Ollama '{}' fallita (HTTP {status}): {}",
+                    "Ollama model '{}' check failed (HTTP {status}): {}",
                     self.model,
-                    detail.as_deref().unwrap_or("risposta non valida")
+                    detail.as_deref().unwrap_or("invalid response")
                 )));
             }
             Err(error) => {
                 return Err(io::Error::other(format!(
-                    "impossibile verificare il modello Ollama '{}': {error}",
+                    "cannot verify the Ollama model '{}': {error}",
                     self.model
                 )));
             }
         };
         let value: Value = response.into_json().map_err(|error| {
-            io::Error::other(format!("risposta verifica Ollama non valida: {error}"))
+            io::Error::other(format!("invalid Ollama verification response: {error}"))
         })?;
         if !value["details"].is_object() {
             return Err(io::Error::other(
-                "risposta verifica Ollama senza dettagli del modello",
+                "Ollama verification response without model details",
             ));
         }
         Ok(())
@@ -206,7 +206,7 @@ impl Corrector {
         let body = match response.into_string() {
             Ok(body) => body,
             Err(error) => {
-                let message = format!("lettura risposta Ollama: {error}");
+                let message = format!("reading Ollama response: {error}");
                 return Ok(job.original_reply(Some(ResponseWarning::Error(message))));
             }
         };
@@ -307,7 +307,7 @@ fn corrected_prefix(original: &str, corrected: &str, commit_chars: usize) -> io:
         return Ok(corrected.to_owned());
     }
     if commit_chars == 0 || commit_chars > before.len() {
-        return Err(io::Error::other("limite finestra Ollama non valido"));
+        return Err(io::Error::other("invalid Ollama window limit"));
     }
     let prefix = edit_distances(&before[..commit_chars], &after);
     let before_tail: Vec<char> = before[commit_chars..].iter().rev().copied().collect();
@@ -333,9 +333,7 @@ fn corrected_prefix(original: &str, corrected: &str, commit_chars: usize) -> io:
                 j.abs_diff(commit_chars),
             )
         })
-        .ok_or_else(|| {
-            io::Error::other("impossibile allineare la risposta Ollama alla finestra")
-        })?;
+        .ok_or_else(|| io::Error::other("cannot align the Ollama response with the window"))?;
     Ok(after[..boundary].iter().collect())
 }
 
@@ -385,7 +383,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string()
-            .contains("scrittura log Ollama"));
+            .contains("writing Ollama log"));
     }
 
     #[test]

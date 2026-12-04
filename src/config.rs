@@ -7,38 +7,38 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-cwvista - decodifica Morse da audio continuo
+cwvista - decode Morse from continuous audio
 
-Uso: cwvista [opzioni]
-  --config FILE         usa un file TOML al posto di tutte le altre opzioni
-  --device NOME         dispositivo ALSA per arecord (default: default)
-  --output-device NOME  dispositivo ALSA per aplay (default: default)
-  --stdin               legge PCM grezzo da stdin invece di arecord
-  --rate HZ             campionamento 8000..192000 Hz (default: 8000)
-  --frequency HZ        tono CW 100..rate/4 Hz (default: 600)
-  --threshold N         soglia minima 0.0001..1 (default: 0.01)
-  --wpm N               velocita iniziale 5..60 (default: 20)
-  --rigctld IP:PORTA    abilita CAT Hamlib tramite rigctld (CW e frequenza radio)
-  --status              mostra frequenza, filtro, livello e WPM
-  --callsigns           riconosce nominativi e dati DXCC con database CTY
-  --mycallsign CALL     esclude il proprio nominativo dalla lista CTY
-  --ollama              corregge il testo con Ollama locale
-  --ollama-model M      modello Ollama (default: qwen2.5:0.5b)
-  --ollama-port N       porta locale Ollama 1..65535 (default: 11434)
-  --ollama-prompt FILE  prompt di sistema (default: ./ollama-prompt.md)
-  --ollama-debug FILE   registra richieste e risposte; richiede --ollama
-  -h, --help            mostra questo aiuto
+Usage: cwvista [options]
+  --config FILE         use a TOML file instead of all other options
+  --device NAME         ALSA device for arecord (default: default)
+  --output-device NAME  ALSA device for aplay (default: default)
+  --stdin               read raw PCM from stdin instead of arecord
+  --rate HZ             sample rate 8000..192000 Hz (default: 8000)
+  --frequency HZ        CW tone 100..rate/4 Hz (default: 600)
+  --threshold N         minimum threshold 0.0001..1 (default: 0.01)
+  --wpm N               initial speed 5..60 (default: 20)
+  --rigctld IP:PORT     enable Hamlib CAT through rigctld (CW and radio frequency)
+  --status              show frequency, filter, level and WPM
+  --callsigns           recognise callsigns and DXCC data with the CTY database
+  --mycallsign CALL     exclude your own callsign from the CTY list
+  --ollama              correct the text with a local Ollama
+  --ollama-model M      Ollama model (default: qwen2.5:0.5b)
+  --ollama-port N       local Ollama port 1..65535 (default: 11434)
+  --ollama-prompt FILE  system prompt (default: ./ollama-prompt.md)
+  --ollama-debug FILE   log requests and responses; requires --ollama
+  -h, --help            show this help
 
-Audio: mono, PCM firmato 16 bit little-endian. Il testo decodificato va su stdout.
-Durante la cattura interattiva: scrivere e premere Invio per trasmettere CW;
-Pagina Su/Giu +/-10 Hz, frecce sinistra/destra cursore, su/giu cronologia TX;
-Ctrl+N attiva/disattiva NR.
-Digitare /HELP nel campo TX per i comandi della videata; // trasmette / iniziale.
-La trasmissione audio usa l'ultimo WPM ricevuto, o --wpm prima della ricezione;
-con --rigctld usa il keyer e la velocita impostata sulla radio.
---callsigns richiede una connessione Internet e un terminale condiviso per stdout e stderr.
-Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; finestre sovrapposte
-di 25..40 caratteri, oppure blocchi brevi dopo 2 secondi di inattivita.
+Audio: mono, signed 16-bit little-endian PCM. Decoded text goes to stdout.
+While capturing interactively: type and press Enter to transmit CW;
+Page Up/Down +/-10 Hz, left/right arrows move the cursor, up/down browse the TX history;
+Ctrl+N toggles NR.
+Type /HELP in the TX field for the on-screen commands; // sends a leading /.
+Audio transmission uses the last received WPM, or --wpm before any reception;
+with --rigctld it uses the keyer and the speed set on the radio.
+--callsigns needs an Internet connection and a terminal shared by stdout and stderr.
+Ollama: temperature 0, top_p 0.1, repeat_penalty 1.2; overlapping windows
+of 25..40 characters, or short blocks after 2 seconds of inactivity.
 ";
 
 #[derive(Deserialize)]
@@ -103,13 +103,13 @@ fn build_macros(
             .strip_prefix('f')
             .and_then(|n| n.parse::<usize>().ok())
             .filter(|n| (1..=12).contains(n))
-            .ok_or_else(|| format!("macro '{key}': usare f1..f12"))?;
+            .ok_or_else(|| format!("macro '{key}': use f1..f12"))?;
         if texts[number - 1].is_some() {
-            return Err(format!("macro '{key}' duplicata"));
+            return Err(format!("macro '{key}' duplicated"));
         }
         let expanded = if text.to_ascii_uppercase().contains("{MYCALL}") {
             let callsign = mycallsign
-                .ok_or_else(|| format!("macro '{key}': {{MYCALL}} richiede mycallsign"))?;
+                .ok_or_else(|| format!("macro '{key}': {{MYCALL}} requires mycallsign"))?;
             text.replace("{MYCALL}", callsign)
                 .replace("{mycall}", callsign)
         } else {
@@ -118,7 +118,7 @@ fn build_macros(
         let normalized =
             transmit::normalize(&expanded).map_err(|error| format!("macro '{key}': {error}"))?;
         if normalized.len() > 512 {
-            return Err(format!("macro '{key}': massimo 512 caratteri"));
+            return Err(format!("macro '{key}': at most 512 characters"));
         }
         texts[number - 1] = Some(normalized);
     }
@@ -127,7 +127,7 @@ fn build_macros(
 
 fn normalize_mycallsign(callsign: &mut str) -> Result<(), String> {
     if !callsign::plausible_base_callsign(callsign) {
-        return Err("--mycallsign: nominativo base non valido".into());
+        return Err("--mycallsign: invalid base callsign".into());
     }
     callsign.make_ascii_uppercase();
     Ok(())
@@ -180,73 +180,63 @@ pub fn parse_args() -> Result<Option<Config>, String> {
                         config.rigctld = Some(
                             value
                                 .parse()
-                                .map_err(|_| format!("{arg}: usare IP:PORTA numerico"))?,
+                                .map_err(|_| format!("{arg}: use a numeric IP:PORT"))?,
                         );
                     }
                     "--ollama-port" => {
-                        config.ollama_port = value
-                            .parse()
-                            .map_err(|_| format!("{arg}: valore non valido"))?
+                        config.ollama_port =
+                            value.parse().map_err(|_| format!("{arg}: invalid value"))?
                     }
                     "--rate" => {
-                        config.rate = value
-                            .parse()
-                            .map_err(|_| format!("{arg}: valore non valido"))?
+                        config.rate = value.parse().map_err(|_| format!("{arg}: invalid value"))?
                     }
                     "--frequency" => {
-                        config.frequency = value
-                            .parse()
-                            .map_err(|_| format!("{arg}: valore non valido"))?
+                        config.frequency =
+                            value.parse().map_err(|_| format!("{arg}: invalid value"))?
                     }
                     "--threshold" => {
-                        config.threshold = value
-                            .parse()
-                            .map_err(|_| format!("{arg}: valore non valido"))?
+                        config.threshold =
+                            value.parse().map_err(|_| format!("{arg}: invalid value"))?
                     }
                     "--wpm" => {
-                        config.wpm = value
-                            .parse()
-                            .map_err(|_| format!("{arg}: valore non valido"))?
+                        config.wpm = value.parse().map_err(|_| format!("{arg}: invalid value"))?
                     }
                     _ => unreachable!(),
                 }
             }
-            _ => return Err(format!("opzione sconosciuta: {arg}")),
+            _ => return Err(format!("unknown option: {arg}")),
         }
     }
     // At least four samples per cycle and sufficient time resolution for CW.
     if !(8000..=192000).contains(&config.rate) {
-        return Err("--rate deve essere tra 8000 e 192000 Hz".into());
+        return Err("--rate must be between 8000 and 192000 Hz".into());
     }
     if !config.frequency.is_finite()
         || !(100.0..=config.rate as f64 / 4.0).contains(&config.frequency)
     {
-        return Err(
-            "--frequency deve essere tra 100 Hz e un quarto della frequenza di campionamento"
-                .into(),
-        );
+        return Err("--frequency must be between 100 Hz and a quarter of the sample rate".into());
     }
     if !config.threshold.is_finite() || !(0.0001..=1.0).contains(&config.threshold) {
-        return Err("--threshold deve essere tra 0.0001 e 1".into());
+        return Err("--threshold must be between 0.0001 and 1".into());
     }
     if !config.wpm.is_finite() || !(5.0..=60.0).contains(&config.wpm) {
-        return Err("--wpm deve essere tra 5 e 60".into());
+        return Err("--wpm must be between 5 and 60".into());
     }
     if config.device.is_empty() {
-        return Err("--device non puo essere vuoto".into());
+        return Err("--device cannot be empty".into());
     }
     if config.output_device.is_empty() {
-        return Err("--output-device non puo essere vuoto".into());
+        return Err("--output-device cannot be empty".into());
     }
     if let Some(callsign) = &mut config.mycallsign {
         normalize_mycallsign(callsign)?;
     }
     config.macro_texts = build_macros(&config.macros, config.mycallsign.as_deref())?;
     if config.ollama_model.is_empty() || config.ollama_port == 0 {
-        return Err("modello o porta Ollama non validi".into());
+        return Err("invalid Ollama model or port".into());
     }
     if config.ollama_debug.is_some() && !config.ollama {
-        return Err("--ollama-debug richiede --ollama".into());
+        return Err("--ollama-debug requires --ollama".into());
     }
     Ok(Some(config))
 }

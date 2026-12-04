@@ -256,11 +256,10 @@ With `--rigctld`, text is sent with the radio's own keyer instead of `aplay`:
 - The radio must be in CW/CWR mode with full break-in, and Hamlib must support
   the needed keyer commands.
 - The speed is the one set on the radio. Do not change it during a message.
-- The whole message is sent to the radio's keyer in one `send_morse` command,
-  with no pauses. The screen shows the text as queued, not as already
-  transmitted. Check that your radio's keyer buffer is large enough for your
-  longest message (about 30 characters on many Icom radios) and test with a
-  dummy load that no letters are lost.
+- The message is sent to the radio's keyer in chunks of at most 25
+  characters (the IC-7300 buffer holds about 30). After each chunk the program
+  waits for the keyer to finish, with a short gap of 4 dots between words. The
+  screen shows each character when the keyer reaches it.
 - If CAT or `rigctld` stops responding, the radio may keep sending text that
   is already queued. Keep the radio's physical controls within reach and check
   mode, frequency and load before transmitting.
@@ -268,105 +267,24 @@ With `--rigctld`, text is sent with the radio's own keyer instead of `aplay`:
   networks.
 - This integration has not been verified on a real IC-7300.
 
-## AI correction with Ollama
+#### Troubleshooting: USB drops when transmitting
 
-Decoding errors can be fixed by a local model. It is optional and off by
-default.
+If the radio disappears from the computer as soon as you transmit (`rigctld`
+times out and `/dev/serial/by-id/` loses the radio) and only a power cycle or
+a reboot brings it back, the kernel log shows something like:
 
-1. Install [Ollama](https://ollama.com/), then start it and download a model:
-
-   ```console
-   ollama serve
-   ollama pull qwen2.5:7b        # in another terminal
-   ```
-
-2. Start cwvista with the model:
-
-   ```console
-   ./target/release/cwvista --status --ollama --ollama-model qwen2.5:7b
-   ```
-
-cwvista never starts Ollama for you. At startup it checks that the server
-answers and that the model is installed. **If not, it prints the reason and
-keeps running without AI correction**: Ollama not running, not installed, or
-model missing (with the `ollama pull` command to use). If Ollama stops later,
-the original text is kept and the next request tries again.
-
-How it works:
-
-- Text appears immediately and is corrected in overlapping windows of 25 to 40
-  characters. A shorter block is sent after two seconds of silence.
-- Text waiting for correction is light yellow. Changed or added words turn
-  bright cyan after the answer.
-- With redirected output, text is written only after correction.
-- A background worker sends the requests, so audio is not blocked. If Ollama
-  cannot keep up (more than 8 windows waiting), the `AI` dot turns red and the
-  new text is shown uncorrected until it catches up. cwvista never stops
-  because of this. Larger models are slower and need more memory.
-- Windows made only of noise letters (E, I, S, H, T, A, N, M, D, `?`) are not
-  sent to the model.
-- Requests are local and ignore proxies. They use `temperature 0`, `top_p 0.1`
-  and `repeat_penalty 1.2`. Qwen3 thinking mode is disabled.
-- The prompt is `ollama-prompt.md` in the current directory. Edit it without
-  recompiling, or point to another file with `--ollama-prompt`. A missing or
-  empty file is an error.
-- The model **may wrongly change words, callsigns and numbers**: check
-  important radio data. The first request can be slow while the model loads.
-
-### Debug log
-
-```console
-./target/release/cwvista --status --ollama --ollama-debug ollama-debug.log
-tail -f ollama-debug.log        # in another terminal
+```text
+usb usb1-port4: disabled by hub (EMI?), re-enabling...
+cp210x ttyUSB0: cp210x converter now disconnected
+usb 1-4: Device not responding to setup address
 ```
 
-The log contains the text sent to Ollama and the answers, so it may hold
-received text: protect it and delete it when done. If the log cannot be opened
-or written, the program stops.
+This is radio-frequency interference from the transmitter getting into the USB
+cable or the computer, not a bug in cwvista: a program cannot make the kernel
+disable a USB port. It was seen with the IC-7300 at full power and solved by
+**reducing the transmit power**. If you need more power, put ferrite chokes on
+the USB cable (near the radio) and on the coax, keep the antenna and cables
+away from the computer, and use a short shielded USB cable plugged directly
+into the computer, without a hub. To recover without rebooting, switch the
+radio off, unplug and replug the USB cable, then restart `rigctld`.
 
-## How it is built
-
-Threads and channels keep capture, decoding, display and slow tasks separate:
-
-| File | Role |
-| --- | --- |
-| `src/main.rs` | Startup, `arecord`/stdin capture, thread wiring |
-| `src/config.rs` | Command-line options, `.toml` configuration, macros |
-| `src/output.rs` | Display events, AI correction worker, Ollama checks |
-| `src/keyboard.rs` | Keyboard thread: tuning, TX input, macros, Esc |
-| `src/shutdown.rs` | Shared stop request used by all threads |
-| `src/decoder.rs` | Tone detection (Goertzel), thresholds, noise filter, WPM |
-| `src/audio.rs` | `arecord` capture, detection loop, TX scheduling |
-| `src/terminal.rs` | Screen state and tests; `src/terminal/` holds drawing (`render`), TX, callsigns, corrections and levels |
-| `src/tuning.rs` | Keyboard and message history |
-| `src/transmit.rs` | Morse audio generation |
-| `src/rig.rs` | Hamlib/`rigctld` client |
-| `src/callsign.rs` | CTY download and callsign lookup |
-| `src/correction.rs` | Ollama worker, response checks |
-
-The detector uses a 14 ms window updated every 4 ms, with adaptive thresholds.
-Reception is paused while transmitting.
-
-## Development
-
-```console
-cargo test
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo audit            # needs cargo-audit
-```
-
-The same checks run on GitHub Actions for every push to `master`, every pull
-request and once a week (`.github/workflows/ci.yml`).
-
-Pushing a tag that starts with `v` (for example `v1.0.0`) runs the GitHub
-Actions release workflow. It runs the tests, builds a Linux x86-64 binary on
-Ubuntu 22.04 (glibc 2.35 or later), and publishes a release with a tarball and
-its SHA-256 checksum. The archive holds the executable, the Ollama prompt, the
-README and the license. Run the executable from the extracted folder to use the
-bundled `ollama-prompt.md`.
-
-```console
-git tag v1.0.0
-git push origin v1.0.0
-```

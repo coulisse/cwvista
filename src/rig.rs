@@ -54,13 +54,13 @@ impl Rig {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "risposta rigctld incompleta",
+                    "incomplete rigctld response",
                 ));
             }
             if line.len() > 4096 || lines.len() > 64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "risposta rigctld troppo lunga",
+                    "rigctld response too long",
                 ));
             }
             let line = line.trim_end().to_owned();
@@ -92,7 +92,7 @@ impl Rig {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("risposta Hamlib senza {key}"),
+                    format!("Hamlib response without {key}"),
                 )
             })
     }
@@ -102,13 +102,13 @@ impl Rig {
             .parse::<u64>()
             .ok()
             .filter(|value| *value > 0)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frequenza radio non valida"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid radio frequency"))
     }
 
     pub fn strength(&self) -> io::Result<i32> {
         self.value("get_level STRENGTH", "Level Value:")?
             .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "S-meter radio non valido"))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid radio S-meter"))
     }
 
     fn stop_morse(&self) -> io::Result<()> {
@@ -127,36 +127,31 @@ impl Rig {
         let mode = self.value("get_mode", "Mode:")?;
         if mode != "CW" && mode != "CWR" {
             return Err(io::Error::other(format!(
-                "radio in modo {mode}, richiesto CW o CWR"
+                "radio is in {mode} mode, CW or CWR required"
             )));
         }
         if self.value("get_func FBKIN", "Func Status:")? != "1" {
             return Err(io::Error::other(
-                "attivare full break-in (FBKIN) sulla radio",
+                "enable full break-in (FBKIN) on the radio",
             ));
         }
         let speed: u32 = self
             .value("get_level KEYSPD", "Level Value:")?
             .parse()
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "velocita CW radio non valida")
-            })?;
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid radio CW speed"))?;
         if !(5..=100).contains(&speed) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "velocita CW radio fuori intervallo",
+                "radio CW speed out of range",
             ));
         }
         let result = (|| {
             if stop.load(Ordering::Relaxed) {
                 return Err(crate::transmit::interrupted());
             }
-            // The whole message goes to the radio's keyer in one command.
-            self.command(&format!("send_morse {text}"), Duration::from_secs(3))?;
-            // Report each character when the keyer reaches it, staying responsive to stop.
+            // The radio's keyer buffer is small: send the message in short chunks.
             let dot = 1.2 / f64::from(speed);
-            let started = Instant::now();
-            let wait_until = |units: u64| -> io::Result<()> {
+            let pause = |started: Instant, units: u64| -> io::Result<()> {
                 let deadline = started + Duration::from_secs_f64(units as f64 * dot);
                 while Instant::now() < deadline {
                     if stop.load(Ordering::Relaxed) {
@@ -166,18 +161,33 @@ impl Rig {
                 }
                 Ok(())
             };
-            let mut sent = String::new();
-            for c in text.chars() {
-                sent.push(c);
-                if c != ' ' {
-                    let end = crate::transmit::duration_units(&sent) - 7;
-                    let own = crate::transmit::duration_units(&c.to_string()) - 7;
-                    wait_until(end - own)?;
+            for (prefix_space, chunk) in chunks(&text) {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(crate::transmit::interrupted());
                 }
-                on_character(c)?;
+                if prefix_space {
+                    // Short word gap between chunks.
+                    pause(Instant::now(), 4)?;
+                }
+                self.command(&format!("send_morse {chunk}"), Duration::from_secs(3))?;
+                let started = Instant::now();
+                if prefix_space {
+                    on_character(' ')?;
+                }
+                // Report each character when the keyer reaches it, staying responsive to stop.
+                let mut sent = String::new();
+                for c in chunk.chars() {
+                    sent.push(c);
+                    if c != ' ' {
+                        let end = crate::transmit::duration_units(&sent) - 7;
+                        let own = crate::transmit::duration_units(&c.to_string()) - 7;
+                        pause(started, end - own)?;
+                    }
+                    on_character(c)?;
+                }
+                pause(started, crate::transmit::duration_units(&chunk))?;
+                self.command("wait_morse", Duration::from_secs(35))?;
             }
-            wait_until(crate::transmit::duration_units(&text))?;
-            self.command("wait_morse", Duration::from_secs(35))?;
             if stop.load(Ordering::Relaxed) {
                 return Err(crate::transmit::interrupted());
             }
@@ -186,13 +196,39 @@ impl Rig {
         if let Err(error) = result {
             if let Err(stop_error) = self.stop_morse() {
                 return Err(io::Error::other(format!(
-                    "{error}; arresto CW non confermato: {stop_error}"
+                    "{error}; CW stop not confirmed: {stop_error}"
                 )));
             }
             return Err(error);
         }
         Ok(())
     }
+}
+
+fn chunks(text: &str) -> Vec<(bool, String)> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut prefix_space = false;
+    for word in text.split_whitespace() {
+        for (index, part) in word.as_bytes().chunks(25).enumerate() {
+            let part = std::str::from_utf8(part).expect("normalized ASCII");
+            let space = index == 0 && (!current.is_empty() || !result.is_empty());
+            if !current.is_empty() && current.len() + usize::from(space) + part.len() > 25 {
+                result.push((prefix_space, std::mem::take(&mut current)));
+                prefix_space = space;
+            }
+            if !current.is_empty() && space {
+                current.push(' ');
+            } else if current.is_empty() && space && !result.is_empty() {
+                prefix_space = true;
+            }
+            current.push_str(part);
+        }
+    }
+    if !current.is_empty() {
+        result.push((prefix_space, current));
+    }
+    result
 }
 
 #[cfg(test)]
@@ -311,16 +347,18 @@ mod tests {
     }
 
     #[test]
-    fn long_message_is_sent_in_a_single_command() {
+    fn long_message_is_sent_in_chunks_of_at_most_25_characters() {
         let text = "E E E E E E E E E E E E E E E E E E E E";
         let (rig, worker) = server(vec![
             ("get_mode", "get_mode:\nMode: CW\nPassband: 500\nRPRT 0\n"),
             ("get_func FBKIN", "get_func: FBKIN\n1\nRPRT 0\n"),
             ("get_level KEYSPD", "get_level: KEYSPD\n100\nRPRT 0\n"),
             (
-                Box::leak(format!("send_morse {text}").into_boxed_str()),
+                "send_morse E E E E E E E E E E E E E",
                 "send_morse:\nRPRT 0\n",
             ),
+            ("wait_morse", "wait_morse:\nRPRT 0\n"),
+            ("send_morse E E E E E E E", "send_morse:\nRPRT 0\n"),
             ("wait_morse", "wait_morse:\nRPRT 0\n"),
         ]);
         let mut output = String::new();

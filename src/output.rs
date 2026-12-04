@@ -31,14 +31,14 @@ pub type DisplayHandle = Arc<Mutex<terminal::Display>>;
 pub fn emit(events: &SyncSender<OutputEvent>, event: OutputEvent) -> io::Result<()> {
     events
         .send(event)
-        .map_err(|_| io::Error::other("thread output terminato"))
+        .map_err(|_| io::Error::other("output thread terminated"))
 }
 
 /// Lock the shared screen; a poisoned lock means another thread panicked.
 pub fn lock_display(display: &DisplayHandle) -> io::Result<MutexGuard<'_, terminal::Display>> {
     display
         .lock()
-        .map_err(|_| io::Error::other("blocco output danneggiato"))
+        .map_err(|_| io::Error::other("output lock poisoned"))
 }
 
 pub fn write_character(
@@ -77,7 +77,7 @@ pub fn apply_reply(reply: Reply, display: &Option<DisplayHandle>) -> io::Result<
 pub fn transmit_event(event: OutputEvent, display: &Option<DisplayHandle>) -> io::Result<()> {
     let display = display
         .as_ref()
-        .ok_or_else(|| io::Error::other("terminale TX non disponibile"))?;
+        .ok_or_else(|| io::Error::other("TX terminal unavailable"))?;
     let mut display = lock_display(display)?;
     match event {
         OutputEvent::TransmitStart(message) => display.transmit_start(&message),
@@ -174,7 +174,7 @@ pub fn submit(
     };
     let is_request = is_request && !bypass;
     jobs.send(job)
-        .map_err(|_| io::Error::other("thread Ollama terminato"))?;
+        .map_err(|_| io::Error::other("Ollama thread terminated"))?;
     if is_request {
         if let Some(display) = display {
             lock_display(display)?.pending(*start, window_end)?;
@@ -238,20 +238,17 @@ pub fn report_ollama_status(
     } else if status.phase == Phase::Incomplete {
         writeln!(
             io::stderr().lock(),
-            "cwvista: risposta Ollama incompleta; testo originale conservato"
+            "cwvista: incomplete Ollama response; original text kept"
         )
     } else if status.phase == Phase::Invalid {
         writeln!(
             io::stderr().lock(),
-            "cwvista: correzione Ollama non valida; testo originale conservato"
+            "cwvista: invalid Ollama correction; original text kept"
         )
     } else if let Some(error) = error_detail {
-        writeln!(
-            io::stderr().lock(),
-            "cwvista: {error}; testo originale conservato"
-        )
+        writeln!(io::stderr().lock(), "cwvista: {error}; original text kept")
     } else if log_status && status.phase == Phase::Working {
-        writeln!(io::stderr().lock(), "AI: elaborazione")
+        writeln!(io::stderr().lock(), "AI: processing")
     } else {
         Ok(())
     }
@@ -283,7 +280,7 @@ pub fn correcting_output(
                     status,
                     &worker_display,
                     log_status,
-                    Some("Ollama troppo lento: correzione saltata"),
+                    Some("Ollama too slow: correction skipped"),
                 ) {
                     let _ = reply_tx.send(Err(error));
                     break;
@@ -365,7 +362,7 @@ pub fn correcting_output(
                     usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 windows.previous.clear();
                 ack.send(())
-                    .map_err(|_| io::Error::other("thread trasmissione terminato"))?;
+                    .map_err(|_| io::Error::other("transmit thread terminated"))?;
             }
             Ok(OutputEvent::Pause) => {
                 pending +=
@@ -400,13 +397,13 @@ pub fn correcting_output(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("thread Ollama terminato"));
+                return Err(io::Error::other("Ollama thread terminated"));
             }
         }
     }
     worker
         .join()
-        .map_err(|_| io::Error::other("thread Ollama interrotto"))?;
+        .map_err(|_| io::Error::other("Ollama thread interrupted"))?;
     Ok(())
 }
 
@@ -417,16 +414,16 @@ pub fn ollama_installed() -> bool {
     })
 }
 
-/// Verifica il modello senza avviare nulla; l'errore spiega perche l'AI non e disponibile.
+/// Checks the model without starting anything; the error explains why the AI is unavailable.
 pub fn check_ollama(corrector: &mut Corrector) -> Result<(), String> {
     match corrector.verify_model() {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error.to_string()),
         Err(error) if !ollama_installed() => Err(format!(
-            "Ollama non risulta installato (comando 'ollama' assente dal PATH): {error}"
+            "Ollama does not appear to be installed ('ollama' command not found in PATH): {error}"
         )),
         Err(error) => Err(format!(
-            "Ollama non e in esecuzione (avvialo con 'ollama serve'): {error}"
+            "Ollama is not running (start it with 'ollama serve'): {error}"
         )),
     }
 }

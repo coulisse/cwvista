@@ -201,7 +201,7 @@ fn status_does_not_change_decoded_output() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "SOS SOS");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Livello:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Level:"));
     assert!(!output.stderr.contains(&b'\r'));
 }
 
@@ -216,7 +216,7 @@ fn rigctld_connection_errors_are_reported() {
 fn rejects_truncated_pcm_and_invalid_options() {
     let output = run_with_input(&["--stdin"], &[0]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("campione troncato"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("sample truncated"));
     let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
         .args(["--frequency", "NaN"])
         .output()
@@ -305,7 +305,7 @@ fn toml_config_decodes_audio_and_uses_defaults() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"SOS SOS");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Livello:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Level:"));
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn toml_config_passes_ollama_settings_to_the_worker() {
     );
     assert_eq!(output.stdout, b"CQ CQ");
     assert_eq!(request["model"], "qwen2.5:7b");
-    assert_eq!(request["system"], "Prompt personalizzato per la prova.\n");
+    assert_eq!(request["system"], "Custom prompt for the test.\n");
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn callsigns_without_a_shared_terminal_preserve_plain_stdout() {
     let output = run_with_input(&["--stdin", "--callsigns"], &audio(8000, 20.0));
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "SOS SOS");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("riconoscimento disattivato"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("recognition disabled"));
 }
 
 fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
@@ -500,9 +500,9 @@ fn missing_model_disables_ai_and_continues() {
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("qwen3:8b"));
-    assert!(error.contains("non installato"));
+    assert!(error.contains("not installed"));
     assert!(error.contains("ollama pull qwen3:8b"));
-    assert!(error.contains("correzione AI disattivata"));
+    assert!(error.contains("AI correction disabled"));
 }
 
 #[test]
@@ -517,9 +517,9 @@ fn unavailable_ollama_is_distinguished_from_missing_model() {
         .unwrap();
     assert!(output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("impossibile verificare il modello Ollama"));
-    assert!(error.contains("correzione AI disattivata"));
-    assert!(!error.contains("non installato"));
+    assert!(error.contains("cannot verify the Ollama model"));
+    assert!(error.contains("AI correction disabled"));
+    assert!(!error.contains("not installed"));
 }
 
 #[test]
@@ -535,8 +535,8 @@ fn invalid_preflight_responses_are_not_reported_as_missing_models() {
             r#"{"error":"endpoint not found"}"#,
             "HTTP 404",
         ),
-        ("200 OK", "not json", "risposta verifica Ollama non valida"),
-        ("200 OK", "{}", "senza dettagli del modello"),
+        ("200 OK", "not json", "invalid Ollama verification response"),
+        ("200 OK", "{}", "without model details"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -560,7 +560,7 @@ fn invalid_preflight_responses_are_not_reported_as_missing_models() {
         assert!(output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(expected), "{error}");
-        assert!(!error.contains("non installato"));
+        assert!(!error.contains("not installed"));
     }
 }
 
@@ -597,7 +597,7 @@ fn ollama_corrects_decoded_audio_instead_of_printing_raw_text() {
     );
     assert_eq!(output.stdout, b"CQ CQ");
     let status = String::from_utf8_lossy(&output.stderr);
-    assert!(status.contains("AI: elaborazione"));
+    assert!(status.contains("AI: processing"));
     assert!(!status.contains('\u{1f4a1}'));
     assert!(!status.contains("Ollama:"));
 }
@@ -707,7 +707,7 @@ fn short_block_is_sent_after_inactivity_before_eof() {
         Err(error) => {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("nessuna richiesta durante la pausa: {error}");
+            panic!("no request during the pause: {error}");
         }
     };
     let body: serde_json::Value = serde_json::from_str(&request).unwrap();
@@ -777,7 +777,7 @@ fn ollama_reports_unchanged_response() {
     server.join().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"SOS SOS");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("AI: elaborazione"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("AI: processing"));
 }
 
 #[test]
@@ -800,8 +800,8 @@ fn ollama_errors_are_reported() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"SOS SOS");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Ollama"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("testo originale conservato"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("AI: elaborazione"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("original text kept"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("AI: processing"));
 }
 
 #[test]
@@ -828,7 +828,7 @@ fn ollama_disconnect_after_preflight_preserves_received_text() {
     assert_eq!(output.stdout, b"SOS SOS");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Ollama"));
-    assert!(error.contains("testo originale conservato"));
+    assert!(error.contains("original text kept"));
 }
 
 fn mock_ollama_recovering() -> (u16, thread::JoinHandle<usize>) {
@@ -897,7 +897,7 @@ fn ollama_retries_after_runtime_failure() {
         String::from_utf8(output.stdout).unwrap(),
         format!("{}{}", "SOS ".repeat(4), "S0S ".repeat(11) + "S0S")
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("testo originale conservato"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("original text kept"));
 }
 
 #[test]
@@ -977,7 +977,7 @@ fn ollama_uses_the_selected_prompt_file() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(body["system"], "Prompt personalizzato per la prova.\n");
+    assert_eq!(body["system"], "Custom prompt for the test.\n");
 }
 
 #[test]
@@ -991,7 +991,7 @@ fn missing_prompt_is_reported_before_capture() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("impossibile leggere il prompt"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read the prompt"));
 }
 
 #[test]
@@ -1070,7 +1070,7 @@ fn debug_log_contains_actual_request_and_response_and_appends() {
     );
     server.join().unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("risposta Ollama incompleta"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete Ollama response"));
     assert_eq!(output.stdout, b"SOS SOS");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -1084,21 +1084,21 @@ fn rejected_ollama_responses_preserve_text_and_later_windows_continue() {
     for (response, warning) in [
         (
             r#"{"response":"TRUNCATED","done":true,"done_reason":"length"}"#,
-            "risposta Ollama incompleta",
+            "incomplete Ollama response",
         ),
         (
             r#"{"response":"REST哈达？ハーマY","done":true,"done_reason":"stop"}"#,
-            "correzione Ollama non valida",
+            "invalid Ollama correction",
         ),
         (
             r#"{"response":"","done":true,"done_reason":"stop"}"#,
-            "correzione Ollama non valida",
+            "invalid Ollama correction",
         ),
         (
             r#"{"done":true,"done_reason":"stop"}"#,
-            "correzione Ollama non valida",
+            "invalid Ollama correction",
         ),
-        ("{invalid json", "correzione Ollama non valida"),
+        ("{invalid json", "invalid Ollama correction"),
     ] {
         assert_rejected_response_recovers(response, warning);
     }
@@ -1172,7 +1172,7 @@ fn debug_log_requires_ollama_and_a_writable_path() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--ollama-debug richiede --ollama"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--ollama-debug requires --ollama"));
     let output = Command::new(env!("CARGO_BIN_EXE_cwvista"))
         .args([
             "--ollama",
@@ -1182,7 +1182,7 @@ fn debug_log_requires_ollama_and_a_writable_path() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("impossibile aprire il log Ollama"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open the Ollama log"));
 }
 
 /// Real recording from the line-in (CW QSO, tone about 684 Hz, noisy).
@@ -1203,6 +1203,6 @@ fn real_line_in_recording_decodes_known_fragments() {
     );
     let text = String::from_utf8_lossy(&output.stdout);
     for fragment in ["K6BW", "HA0LU", "RST 5NN 5NN"] {
-        assert!(text.contains(fragment), "manca {fragment:?} in {text:?}");
+        assert!(text.contains(fragment), "missing {fragment:?} in {text:?}");
     }
 }

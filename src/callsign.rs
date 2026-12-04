@@ -72,7 +72,7 @@ impl Database {
             .map(str::trim)
             .collect();
         if !content.trim_end().ends_with(';') {
-            return Err("file CTY incompleto".into());
+            return Err("incomplete CTY file".into());
         }
         let mut db = Self {
             prefixes: HashMap::new(),
@@ -84,7 +84,7 @@ impl Database {
         {
             let fields: Vec<&str> = record.split(':').map(str::trim).collect();
             if fields.len() != 9 || fields[..8].iter().any(|field| field.is_empty()) {
-                return Err("record CTY non valido".into());
+                return Err("invalid CTY record".into());
             }
             let entity = Entity {
                 country: fields[0].to_owned(),
@@ -96,7 +96,7 @@ impl Database {
                 utc: fields[6].to_owned(),
             };
             if !entity.valid() {
-                return Err(format!("dati CTY non validi: {}", fields[0]));
+                return Err(format!("invalid CTY data: {}", fields[0]));
             }
             db.prefixes.insert(
                 fields[7].trim_start_matches('*').to_ascii_uppercase(),
@@ -115,7 +115,7 @@ impl Database {
                     (false, key)
                 };
                 if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/') {
-                    return Err(format!("alias CTY non valido: {alias}"));
+                    return Err(format!("invalid CTY alias: {alias}"));
                 }
                 let mut value = entity.clone();
                 let mut rest = &alias[end..];
@@ -127,11 +127,11 @@ impl Database {
                         '<' => '>',
                         '{' => '}',
                         '~' => '~',
-                        _ => return Err(format!("eccezione CTY non valida: {alias}")),
+                        _ => return Err(format!("invalid CTY exception: {alias}")),
                     };
                     let close = rest[1..]
                         .find(closer)
-                        .ok_or_else(|| format!("eccezione CTY incompleta: {alias}"))?
+                        .ok_or_else(|| format!("incomplete CTY exception: {alias}"))?
                         + 1;
                     let override_value = &rest[1..close];
                     match opener {
@@ -142,7 +142,7 @@ impl Database {
                         '<' => {
                             let (lat, lon) = override_value
                                 .split_once('/')
-                                .ok_or_else(|| format!("coordinate CTY non valide: {alias}"))?;
+                                .ok_or_else(|| format!("invalid CTY coordinates: {alias}"))?;
                             value.latitude = lat.into();
                             value.longitude = lon.into();
                         }
@@ -151,7 +151,7 @@ impl Database {
                     rest = &rest[close + 1..];
                 }
                 if !value.valid() {
-                    return Err(format!("dati CTY non validi per {key}"));
+                    return Err(format!("invalid CTY data for {key}"));
                 }
                 if exact {
                     db.exact.insert(key.to_ascii_uppercase(), value);
@@ -161,7 +161,7 @@ impl Database {
             }
         }
         if db.prefixes.is_empty() {
-            return Err("database CTY vuoto".into());
+            return Err("empty CTY database".into());
         }
         Ok(db)
     }
@@ -215,7 +215,7 @@ pub fn cache_path() -> io::Result<PathBuf> {
         .filter(|path| Path::new(path).is_absolute())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .ok_or_else(|| io::Error::other("HOME e XDG_CACHE_HOME non impostati"))?;
+        .ok_or_else(|| io::Error::other("HOME and XDG_CACHE_HOME are not set"))?;
     let base = if base.is_absolute() {
         base
     } else {
@@ -270,7 +270,7 @@ fn read_database(path: &Path) -> Result<Database, String> {
         .read_to_string(&mut data)
         .map_err(|e| e.to_string())?;
     if data.len() as u64 > MAX_FILE {
-        return Err("file CTY troppo grande".into());
+        return Err("CTY file too large".into());
     }
     Database::parse(&data)
 }
@@ -283,20 +283,20 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .timeout(Duration::from_secs(15))
         .call()
         .map_err(|error| match error {
-            ureq::Error::Status(status, _) => format!("download CTY fallito: HTTP {status}"),
-            error => format!("download CTY fallito: {error}"),
+            ureq::Error::Status(status, _) => format!("CTY download failed: HTTP {status}"),
+            error => format!("CTY download failed: {error}"),
         })?;
     if !(200..300).contains(&response.status()) {
-        return Err(format!("download CTY fallito: HTTP {}", response.status()));
+        return Err(format!("CTY download failed: HTTP {}", response.status()));
     }
     let mut data = Vec::new();
     response
         .into_reader()
         .take(MAX_FILE + 1)
         .read_to_end(&mut data)
-        .map_err(|error| format!("download CTY fallito: {error}"))?;
+        .map_err(|error| format!("CTY download failed: {error}"))?;
     if data.len() as u64 > MAX_FILE {
-        return Err("download CTY troppo grande".into());
+        return Err("CTY download too large".into());
     }
     Ok(data)
 }
@@ -307,7 +307,7 @@ fn download(path: &Path, stop: &Shutdown) -> Result<Database, String> {
 
 fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, String> {
     if stop.is_requested() {
-        return Err("aggiornamento interrotto".into());
+        return Err("update interrupted".into());
     }
     let url = url.to_owned();
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -316,17 +316,17 @@ fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, St
     });
     let data = loop {
         if stop.is_requested() {
-            return Err("aggiornamento interrotto".into());
+            return Err("update interrupted".into());
         }
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(result) => break result?,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                return Err("thread download CTY terminato".into())
+                return Err("CTY download thread terminated".into())
             }
         }
     };
-    let parent = path.parent().ok_or("percorso cache non valido")?;
+    let parent = path.parent().ok_or("invalid cache path")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -340,19 +340,17 @@ fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, St
         .map_err(|e| e.to_string())?;
     let result = (|| {
         file.write_all(&data)
-            .map_err(|e| format!("scrittura cache CTY: {e}"))?;
+            .map_err(|e| format!("writing CTY cache: {e}"))?;
         let db = read_database(&temp)?;
         if stop.is_requested() {
-            return Err("aggiornamento interrotto".into());
+            return Err("update interrupted".into());
         }
-        fs::rename(&temp, path).map_err(|e| format!("salvataggio cache CTY: {e}"))?;
+        fs::rename(&temp, path).map_err(|e| format!("saving CTY cache: {e}"))?;
         Ok(db)
     })();
     if temp.exists() {
         if let Err(error) = fs::remove_file(&temp) {
-            return Err(format!(
-                "impossibile rimuovere file CTY temporaneo: {error}"
-            ));
+            return Err(format!("cannot remove temporary CTY file: {error}"));
         }
     }
     result
@@ -366,7 +364,7 @@ pub fn start(
         let path = match cache_path() {
             Ok(path) => path,
             Err(error) => {
-                update(Err(format!("cache CTY: {error}")));
+                update(Err(format!("CTY cache: {error}")));
                 return;
             }
         };
@@ -376,7 +374,7 @@ pub fn start(
                 valid = true;
                 update(Ok(db));
             }
-            Err(error) if path.exists() => update(Err(format!("cache CTY non valida: {error}"))),
+            Err(error) if path.exists() => update(Err(format!("invalid CTY cache: {error}"))),
             Err(_) => {}
         }
         loop {
@@ -395,9 +393,9 @@ pub fn start(
                     Err(error) if !stop.is_requested() => update(Err(format!(
                         "{error}; {}",
                         if valid {
-                            "uso cache precedente"
+                            "using previous cache"
                         } else {
-                            "nominativi non disponibili"
+                            "callsigns unavailable"
                         }
                     ))),
                     Err(_) => {}
@@ -502,7 +500,7 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
         for (status, body, expected) in [
             ("200 OK", b"<html>invalid</html>".to_vec(), "CTY"),
             ("500 Internal Server Error", Vec::new(), "HTTP"),
-            ("200 OK", vec![b'x'; MAX_FILE as usize + 1], "troppo grande"),
+            ("200 OK", vec![b'x'; MAX_FILE as usize + 1], "too large"),
         ] {
             let (url, server) = serve_once(status, body);
             let error = match download_from(&url, &path, &stop) {
@@ -548,7 +546,7 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
         stop.request();
         let start = Instant::now();
         let outcome = result.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(matches!(outcome, Err(ref error) if error == "aggiornamento interrotto"));
+        assert!(matches!(outcome, Err(ref error) if error == "update interrupted"));
         assert!(start.elapsed() < Duration::from_secs(2));
         release.send(()).unwrap();
         worker.join().unwrap();

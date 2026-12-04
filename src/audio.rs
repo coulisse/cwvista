@@ -97,7 +97,7 @@ pub fn decode_audio(
         if count % 2 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "PCM incompleto: ultimo campione troncato",
+                "incomplete PCM: last sample truncated",
             ));
         }
         if count == 0 {
@@ -112,7 +112,7 @@ pub fn decode_audio(
                     .take()
                     .unwrap()
                     .join()
-                    .map_err(|_| io::Error::other("thread trasmissione interrotto"))??;
+                    .map_err(|_| io::Error::other("transmit thread interrupted"))??;
                 tx.busy.store(false, Ordering::SeqCst);
                 detector = Detector::new(config.rate, current_frequency, config.threshold);
                 decoder = Decoder::new(f64::from(tx.wpm.load(Ordering::Relaxed)).max(1.0));
@@ -148,7 +148,7 @@ pub fn decode_audio(
                             Ok(()) => break,
                             Err(RecvTimeoutError::Timeout) => continue,
                             Err(RecvTimeoutError::Disconnected) => {
-                                return Err(io::Error::other("thread output terminato"))
+                                return Err(io::Error::other("output thread terminated"))
                             }
                         }
                     }
@@ -216,7 +216,7 @@ pub fn decode_audio(
         match levels.try_send((magnitude, tone, detector.offset())) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
-                return Err(io::Error::other("thread livello terminato"))
+                return Err(io::Error::other("level thread terminated"))
             }
         }
         for item in decoder.update(tone, samples_read as f64 / config.rate as f64) {
@@ -250,7 +250,7 @@ pub fn decode_audio(
         }
         let result = worker
             .join()
-            .map_err(|_| io::Error::other("thread trasmissione interrotto"))?;
+            .map_err(|_| io::Error::other("transmit thread interrupted"))?;
         if let Err(error) = result {
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
@@ -292,7 +292,7 @@ impl<R: Read + AsRawFd> Read for StoppableReader<'_, R> {
                 return Err(error);
             }
             if descriptor.revents & libc::POLLNVAL != 0 {
-                return Err(io::Error::other("descrittore audio non valido"));
+                return Err(io::Error::other("invalid audio descriptor"));
             }
             if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 return self.input.read(bytes);
@@ -340,10 +340,10 @@ pub fn capture(
         .arg(config.rate.to_string())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("impossibile avviare arecord: {e}")))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot start arecord: {e}")))?;
     let result = decode_audio(
         StoppableReader {
-            input: child.stdout.take().expect("stdout configurato"),
+            input: child.stdout.take().expect("stdout configured"),
             stop: &stop,
         },
         &config,
@@ -366,7 +366,7 @@ pub fn capture(
     let status = child.wait()?;
     result?;
     if !status.success() && !stop.is_requested() {
-        return Err(io::Error::other(format!("arecord terminato con {status}")));
+        return Err(io::Error::other(format!("arecord exited with {status}")));
     }
     Ok(())
 }

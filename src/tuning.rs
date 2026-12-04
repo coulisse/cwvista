@@ -277,7 +277,7 @@ impl Keyboard {
             };
         }
         if descriptor.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
-            return Err(io::Error::other("terminale della tastiera non disponibile"));
+            return Err(io::Error::other("keyboard terminal unavailable"));
         }
         if ready == 0 || descriptor.revents & libc::POLLIN == 0 {
             // Nothing followed the ESC byte for a whole poll interval: a lone Esc key.
