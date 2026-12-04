@@ -279,6 +279,10 @@ fn run(config: Config) -> io::Result<()> {
     let display = if (status || ollama || config.callsigns || interactive)
         && terminal::shared_terminal()
     {
+        if interactive {
+            // The animation is only decoration: ignore terminal errors.
+            let _ = terminal::splash(&config.output_device, config.frequency);
+        }
         let mut display = terminal::Display::new(ollama, config.frequency);
         display.set_mycallsign(config.mycallsign.clone());
         if rig.is_some() {
@@ -290,7 +294,7 @@ fn run(config: Config) -> io::Result<()> {
         Some(Arc::new(Mutex::new(display)))
     } else {
         if config.callsigns {
-            eprintln!("cwvista: --callsigns richiede stdout e stderr sullo stesso terminale; recognition disabled");
+            eprintln!("cwvista: --callsigns requires stdout and stderr on the same terminal; recognition disabled");
         }
         None
     };

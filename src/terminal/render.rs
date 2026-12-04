@@ -365,8 +365,8 @@ impl Display {
         } = *layout;
         write!(output, "\x1b[{};1H", graph_rows + info_rows + 2)?;
         let mut line = StatusLine::new(output, width);
-        line.write("─ RX / TX ", style::LABEL)?;
-        line.write(&"─".repeat(width.saturating_sub(10)), style::RULE)?;
+        line.write("╭─ LOG ", style::ACCENT)?;
+        line.write(&"─".repeat(width.saturating_sub(7)), style::RULE)?;
         Ok(())
     }
 

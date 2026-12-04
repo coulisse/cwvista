@@ -134,6 +134,11 @@ values are rejected. Relative paths are relative to the current directory.
 
 ## Reading the screen
 
+On start-up, in an interactive terminal, a short animation keys "CWVISTA" in
+Morse, in plain ASCII and with sound (a tone at `--frequency` played with
+`aplay` on `--output-device`, if available), then stays visible for one second
+before the screen appears.
+
 - **Level bar**: tone level from -60 to 0 dB, with a magenta peak marker. It
   also shows the frequency, filter and WPM.
 - **AUDIO graph**: recent tone level over about 6 seconds (hidden on small

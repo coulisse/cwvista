@@ -7,6 +7,8 @@ mod transmission;
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
+use std::process::{Child, Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::callsign::{self, Database};
@@ -139,6 +141,120 @@ pub fn shared_terminal() -> bool {
         (Ok(stdout), Ok(stderr)) => stdout.rdev() == stderr.rdev(),
         _ => false,
     }
+}
+
+const SPLASH_DOT: Duration = Duration::from_millis(40);
+const SPLASH_LETTERS: [(char, &str); 7] = [
+    ('C', "-.-."),
+    ('W', ".--"),
+    ('V', "...-"),
+    ('I', ".."),
+    ('S', "..."),
+    ('T', "-"),
+    ('A', ".-"),
+];
+
+/// Bold bright white for the whole animation.
+const SPLASH_WHITE: &str = "\x1b[1;97m";
+
+/// Duration of one Morse symbol on screen: the symbol, then a one-dot gap.
+fn splash_symbol(symbol: char) -> Duration {
+    if symbol == '-' {
+        SPLASH_DOT * 3
+    } else {
+        SPLASH_DOT
+    }
+}
+
+/// Mono 16-bit PCM of the start-up animation, in step with what is drawn.
+fn splash_audio(rate: u32, frequency: f64) -> Vec<u8> {
+    let samples = |duration: Duration| (duration.as_secs_f64() * f64::from(rate)) as usize;
+    let ramp = (rate / 200) as usize;
+    let mut pcm = Vec::new();
+    let silence = |pcm: &mut Vec<u8>, duration: Duration| {
+        pcm.resize(pcm.len() + samples(duration) * 2, 0);
+    };
+    for (_, code) in SPLASH_LETTERS {
+        for symbol in code.chars() {
+            let length = samples(splash_symbol(symbol));
+            for i in 0..length {
+                let edge = i.min(length - 1 - i);
+                let envelope = if edge >= ramp {
+                    1.0
+                } else {
+                    edge as f64 / ramp as f64
+                };
+                let phase = 2.0 * std::f64::consts::PI * frequency * i as f64 / f64::from(rate);
+                let value = (f64::from(i16::MAX) * 0.5 * envelope * phase.sin()) as i16;
+                pcm.extend_from_slice(&value.to_le_bytes());
+            }
+            silence(&mut pcm, SPLASH_DOT);
+        }
+        silence(&mut pcm, SPLASH_DOT * 2);
+    }
+    pcm
+}
+
+/// Plays the animation sound with aplay, if available; any failure is ignored.
+fn start_splash_sound(device: &str, frequency: f64) -> Option<Child> {
+    let rate = if frequency < 3500.0 { 8000 } else { 48000 };
+    let mut child = Command::new("aplay")
+        .args(["-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r"])
+        .arg(rate.to_string())
+        .arg("-D")
+        .arg(device)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let pcm = splash_audio(rate, frequency);
+    thread::spawn(move || {
+        let _ = stdin.write_all(&pcm);
+    });
+    Some(child)
+}
+
+/// Short start-up animation: "CWVISTA" keyed in Morse, in plain ASCII and with sound.
+pub fn splash(device: &str, frequency: f64) -> io::Result<()> {
+    let mut sound = start_splash_sound(device, frequency);
+    let mut out = io::stdout().lock();
+    write!(out, "\x1b[2J\x1b[H\x1b[?25l\n\n  ")?;
+    out.flush()?;
+    let mut names = String::from("\n  ");
+    for (letter, code) in SPLASH_LETTERS {
+        let color = SPLASH_WHITE;
+        write!(out, "{color}")?;
+        for symbol in code.chars() {
+            write!(out, "{symbol}")?;
+            out.flush()?;
+            thread::sleep(splash_symbol(symbol) + SPLASH_DOT);
+        }
+        write!(out, "  ")?;
+        out.flush()?;
+        thread::sleep(SPLASH_DOT * 2);
+        write!(out, "{}", style::RESET)?;
+        names.push_str(&format!(
+            "{color}{letter:<width$}{}  ",
+            style::RESET,
+            width = code.len()
+        ));
+    }
+    write!(
+        out,
+        "{names}\n\n  {SPLASH_WHITE}IU1BOW - 73!{}\n",
+        style::RESET
+    )?;
+    out.flush()?;
+    // Keep the finished banner visible for at least one second.
+    thread::sleep(Duration::from_millis(1000));
+    if let Some(child) = &mut sound {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    write!(out, "\x1b[2J\x1b[H\x1b[?25h")?;
+    out.flush()
 }
 
 pub struct Display {
@@ -425,6 +541,23 @@ fn terminal_size() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splash_audio_matches_the_animation_and_contains_tone() {
+        let rate = 8000;
+        let pcm = splash_audio(rate, 600.0);
+        let dots: u32 = SPLASH_LETTERS
+            .iter()
+            .flat_map(|(_, code)| code.chars())
+            .map(|symbol| if symbol == '-' { 4 } else { 2 })
+            .sum::<u32>()
+            + 2 * SPLASH_LETTERS.len() as u32;
+        let expected = (SPLASH_DOT * dots).as_secs_f64() * f64::from(rate);
+        assert!((pcm.len() as f64 / 2.0 - expected).abs() < 2.0 * 14.0);
+        assert!(pcm
+            .chunks(2)
+            .any(|b| i16::from_le_bytes([b[0], b[1]]).abs() > 10_000));
+    }
 
     #[test]
     fn clear_text_preserves_callsigns_and_rejects_stale_corrections() {
@@ -835,7 +968,7 @@ mod tests {
         for (row, name) in [(3, "IZ1CCC"), (4, "IZ1BBB"), (5, "IZ1DDD")] {
             assert!(rendered.contains(&format!("\x1b[{row};1H\x1b[1;92m{name}")));
         }
-        assert!(rendered.contains("\x1b[6;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[6;1H\x1b[1;36m╭─ LOG "));
         assert!(rendered.contains("\x1b[7;1H"));
 
         let mut bytes = Vec::new();
@@ -844,7 +977,7 @@ mod tests {
         assert!(rendered.contains("\x1b[2;1H\x1b[1;92mIZ1BBB"));
         assert!(rendered.contains("\x1b[3;1H\x1b[1;92mIZ1DDD"));
         assert!(!rendered.contains("\x1b[1;92mIZ1CCC\x1b[0m\x1b[0m · Italy"));
-        assert!(rendered.contains("\x1b[4;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[4;1H\x1b[1;36m╭─ LOG "));
 
         let start = text.find("IZ1DDD").unwrap() as u64;
         assert!(display.mark_pending(start, start + 6));
@@ -1012,7 +1145,7 @@ mod tests {
         assert!(rendered.contains("\x1b[2;1H"));
         assert!(rendered.contains("\x1b[3;1H\x1b[3;2mCTY updated: not downloaded"));
         assert!(rendered.contains("\x1b[4;1H\x1b[3;2mCTY file: /tmp/cty.dat"));
-        assert!(rendered.contains("\x1b[5;1H\x1b[6;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[5;1H\x1b[6;1H\x1b[1;36m╭─ LOG "));
         assert!(rendered.contains("\x1b[7;1H"));
 
         let mut bytes = Vec::new();
@@ -1039,7 +1172,7 @@ mod tests {
         display.render(&mut bytes, 16, 7).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
         assert!(rendered.contains("\x1b[4;1H\x1b[1;92mIZ1ABC\x1b[0m\x1b[0m · Italy"));
-        assert!(rendered.contains("\x1b[5;1H\x1b[0;36m─ RX / TX "));
+        assert!(rendered.contains("\x1b[5;1H\x1b[1;36m╭─ LOG "));
         assert!(rendered.contains("\x1b[6;1H\x1b[1;92mIZ1ABC"));
         assert!(rendered.contains("\x1b[7;1H\x1b[1;95mTX❯ "));
     }
@@ -1054,7 +1187,7 @@ mod tests {
             let mut bytes = Vec::new();
             display.render(&mut bytes, 20, rows).unwrap();
             let rendered = String::from_utf8(bytes).unwrap();
-            assert_eq!(rendered.contains("─ RX / TX "), separator);
+            assert_eq!(rendered.contains("╭─ LOG "), separator);
             assert!(rendered.contains(&format!("\x1b[{};1HE", rows - 1)));
             assert!(rendered.contains(&format!("\x1b[{rows};1H\x1b[1;95mTX❯ ")));
         }
