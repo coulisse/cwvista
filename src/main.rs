@@ -140,7 +140,7 @@ fn rig_monitor(
             };
             if value != last || strength != last_strength {
                 if let Some(display) = &display {
-                    match display.lock() {
+                    match lock_display(display) {
                         Ok(mut display) => {
                             display.set_radio_frequency(value);
                             display.set_radio_strength(strength);
@@ -148,7 +148,7 @@ fn rig_monitor(
                                 eprintln!("cwvista: errore visualizzazione radio: {error}");
                             }
                         }
-                        Err(_) => eprintln!("cwvista: blocco output radio danneggiato"),
+                        Err(error) => eprintln!("cwvista: radio: {error}"),
                     }
                 } else if let Some(value) = value {
                     eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
@@ -330,13 +330,13 @@ fn run(config: Config) -> io::Result<()> {
         display.as_ref().map(|display| {
             let display = Arc::clone(display);
             callsign::start(keyboard_done.clone(), move |result| {
-                match display.lock() {
+                match lock_display(&display) {
                     Ok(mut display) => {
                         if let Err(error) = display.callsign_database(result) {
                             eprintln!("cwvista: errore visualizzazione CTY: {error}");
                         }
                     }
-                    Err(_) => eprintln!("cwvista: blocco output CTY danneggiato"),
+                    Err(error) => eprintln!("cwvista: CTY: {error}"),
                 }
             })
         })

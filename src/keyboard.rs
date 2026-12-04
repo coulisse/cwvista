@@ -59,12 +59,7 @@ pub fn run(mut keyboard: tuning::Keyboard, context: Context) -> io::Result<()> {
                         if next != current {
                             frequency.store(next.to_bits(), Ordering::Relaxed);
                             if let Some(display) = &display {
-                                display
-                                    .lock()
-                                    .map_err(|_| {
-                                        io::Error::other("blocco output danneggiato")
-                                    })?
-                                    .frequency(next)?;
+                                lock_display(display)?.frequency(next)?;
                             } else {
                                 writeln!(io::stderr().lock(), "\nFrequenza: {next} Hz")?;
                             }
