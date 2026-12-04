@@ -1,8 +1,8 @@
+use crate::shutdown::Shutdown;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use crate::shutdown::Shutdown;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
@@ -59,7 +59,9 @@ pub fn plausible_base_callsign(part: &str) -> bool {
     };
     digit > 0
         && digit + 1 < part.len()
-        && part.as_bytes()[digit + 1..].iter().any(u8::is_ascii_alphabetic)
+        && part.as_bytes()[digit + 1..]
+            .iter()
+            .any(u8::is_ascii_alphabetic)
 }
 
 impl Database {
@@ -238,7 +240,8 @@ pub fn cache_information(path: &Path) -> [String; 2] {
 }
 
 fn format_local_time(time: SystemTime) -> io::Result<String> {
-    let seconds = time.duration_since(SystemTime::UNIX_EPOCH)
+    let seconds = time
+        .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|error| io::Error::other(format!("invalid modification time: {error}")))?
         .as_secs()
         .try_into()
@@ -252,7 +255,11 @@ fn format_local_time(time: SystemTime) -> io::Result<String> {
     let local = unsafe { local.assume_init() };
     Ok(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min,
+        local.tm_year + 1900,
+        local.tm_mon + 1,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min,
     ))
 }
 
@@ -283,7 +290,9 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         return Err(format!("download CTY fallito: HTTP {}", response.status()));
     }
     let mut data = Vec::new();
-    response.into_reader().take(MAX_FILE + 1)
+    response
+        .into_reader()
+        .take(MAX_FILE + 1)
         .read_to_end(&mut data)
         .map_err(|error| format!("download CTY fallito: {error}"))?;
     if data.len() as u64 > MAX_FILE {
@@ -312,7 +321,9 @@ fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, St
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(result) => break result?,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Err("thread download CTY terminato".into()),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("thread download CTY terminato".into())
+            }
         }
     };
     let parent = path.parent().ok_or("percorso cache non valido")?;
@@ -328,7 +339,8 @@ fn download_from(url: &str, path: &Path, stop: &Shutdown) -> Result<Database, St
         .open(&temp)
         .map_err(|e| e.to_string())?;
     let result = (|| {
-        file.write_all(&data).map_err(|e| format!("scrittura cache CTY: {e}"))?;
+        file.write_all(&data)
+            .map_err(|e| format!("scrittura cache CTY: {e}"))?;
         let db = read_database(&temp)?;
         if stop.is_requested() {
             return Err("aggiornamento interrotto".into());
@@ -425,8 +437,12 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
 
     impl TestDir {
         fn new() -> Self {
-            let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-            let path = std::env::temp_dir().join(format!("cwvista-cty-{}-{nonce}", std::process::id()));
+            let nonce = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("cwvista-cty-{}-{nonce}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -444,10 +460,17 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
         let status = status.to_owned();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let mut request = [0; 1024];
             assert!(stream.read(&mut request).unwrap() > 0);
-            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
             let _ = stream.write_all(&body);
         });
         (url, server)
@@ -463,7 +486,10 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
         fs::write(&path, SAMPLE).unwrap();
         let present = cache_information(&path);
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(present[0], format!("CTY updated: {}", format_local_time(modified).unwrap()));
+        assert_eq!(
+            present[0],
+            format!("CTY updated: {}", format_local_time(modified).unwrap())
+        );
         assert_eq!(present[1], missing[1]);
     }
 
@@ -514,7 +540,9 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
         let worker_path = path.clone();
         let (finished, result) = mpsc::channel();
         let worker = thread::spawn(move || {
-            finished.send(download_from(&url, &worker_path, &worker_stop)).unwrap();
+            finished
+                .send(download_from(&url, &worker_path, &worker_stop))
+                .unwrap();
         });
         ready.recv_timeout(Duration::from_secs(3)).unwrap();
         stop.request();
@@ -545,7 +573,8 @@ France: 14: 27: EU: 46.0: -2.0: -1: F:
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len() + 100
-            ).unwrap();
+            )
+            .unwrap();
         });
         let result = download_from(&url, &path, &Shutdown::default());
         server.join().unwrap();

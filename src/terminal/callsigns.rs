@@ -56,23 +56,32 @@ impl Display {
             }
             if end < text.len() || self.word_complete {
                 let token: String = text[start..end].iter().map(|entry| entry.1).collect();
-                if self.mycallsign.as_deref().is_some_and(|own| {
-                    token.split('/').any(|part| part.eq_ignore_ascii_case(own))
-                }) {
+                if self
+                    .mycallsign
+                    .as_deref()
+                    .is_some_and(|own| token.split('/').any(|part| part.eq_ignore_ascii_case(own)))
+                {
                     start = end;
                     continue;
                 }
                 let pending = text[start..end]
                     .iter()
                     .any(|entry| entry.2 == TextStyle::Pending);
-                let already_shown = self.recent_callsigns.iter().any(|(name, _)| {
-                    name.eq_ignore_ascii_case(&token)
-                });
-                if let Some(entity) = database.lookup(&token).filter(|_| !pending || already_shown) {
+                let already_shown = self
+                    .recent_callsigns
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(&token));
+                if let Some(entity) = database
+                    .lookup(&token)
+                    .filter(|_| !pending || already_shown)
+                {
                     if !pending {
                         self.callsign_marks[start..end].fill(true);
                     }
-                    if !text[start..end].iter().any(|entry| entry.0 >= self.callsigns_since) {
+                    if !text[start..end]
+                        .iter()
+                        .any(|entry| entry.0 >= self.callsigns_since)
+                    {
                         start = end;
                         continue;
                     }
@@ -110,8 +119,13 @@ impl Display {
         }
         let mut slots = std::mem::take(&mut self.recent_callsigns);
         slots.retain(|(name, _)| {
-            !active.iter().any(|(active_name, _)| name.eq_ignore_ascii_case(active_name))
-                && !self.callsign_corrections.iter().any(|(old, _)| name.eq_ignore_ascii_case(old))
+            !active
+                .iter()
+                .any(|(active_name, _)| name.eq_ignore_ascii_case(active_name))
+                && !self
+                    .callsign_corrections
+                    .iter()
+                    .any(|(old, _)| name.eq_ignore_ascii_case(old))
         });
         slots.extend(active);
         if slots.len() > CALLSIGN_ROWS {

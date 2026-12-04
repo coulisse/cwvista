@@ -12,13 +12,13 @@ mod transmit;
 mod tuning;
 
 use audio::{capture, SignalSampler, Transmission};
+use config::{parse_args, Config, HELP};
+use correction::Corrector;
 use decoder::ToneOffset;
-use shutdown::Shutdown;
 use output::{
     check_ollama, correcting_output, lock_display, transmit_event, write_character, OutputEvent,
 };
-use config::{parse_args, Config, HELP};
-use correction::Corrector;
+use shutdown::Shutdown;
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -98,7 +98,10 @@ fn rig_monitor(
         let mut strength_failed = false;
         if display.is_none() {
             if let Some(value) = last {
-                eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
+                eprintln!(
+                    "Frequenza radio: {}",
+                    terminal::format_radio_frequency(value)
+                );
             }
         }
         while !done.is_requested() {
@@ -151,7 +154,10 @@ fn rig_monitor(
                         Err(error) => eprintln!("cwvista: radio: {error}"),
                     }
                 } else if let Some(value) = value {
-                    eprintln!("Frequenza radio: {}", terminal::format_radio_frequency(value));
+                    eprintln!(
+                        "Frequenza radio: {}",
+                        terminal::format_radio_frequency(value)
+                    );
                 }
                 last = value;
                 last_strength = strength;
@@ -181,13 +187,10 @@ fn run_output(
     } else {
         for event in decoded_rx {
             let result = match event {
-                OutputEvent::Received(item) => {
-                    write_character(item, &output_display, &output_wpm)
-                }
+                OutputEvent::Received(item) => write_character(item, &output_display, &output_wpm),
                 OutputEvent::Pause => {
                     if let Some(display) = &output_display {
-                        lock_display(display)?
-                            .receive_pause()
+                        lock_display(display)?.receive_pause()
                     } else {
                         Ok(())
                     }
@@ -209,8 +212,7 @@ fn run_output(
     }
     result?;
     if let Some(display) = finish_display {
-        lock_display(&display)?
-            .finish_callsign()?;
+        lock_display(&display)?.finish_callsign()?;
     }
     Ok(())
 }
@@ -237,17 +239,15 @@ fn run_meter(
             signal.record(Instant::now(), level);
         }
         let interval = if display.is_some() { 100 } else { 250 };
-        if (status || display.is_some())
-            && last_update.elapsed() >= Duration::from_millis(interval)
+        if (status || display.is_some()) && last_update.elapsed() >= Duration::from_millis(interval)
         {
             if let Some(display) = &display {
-                lock_display(display)?
-                    .level(
-                        level,
-                        window_peak,
-                        (tone_in_window, offset_in_window),
-                        &signal.samples,
-                    )?;
+                lock_display(display)?.level(
+                    level,
+                    window_peak,
+                    (tone_in_window, offset_in_window),
+                    &signal.samples,
+                )?;
                 signal.samples.clear();
             } else {
                 let stderr = io::stderr();
@@ -303,9 +303,8 @@ fn run(config: Config) -> io::Result<()> {
     let frequency = Arc::new(AtomicU64::new(config.frequency.to_bits()));
     let noise_filter = Arc::new(AtomicBool::new(false));
     let keyboard_done = Shutdown::default();
-    let rig_thread = rig.map(|rig| {
-        rig_monitor(rig, radio_frequency, display.clone(), keyboard_done.clone())
-    });
+    let rig_thread =
+        rig.map(|rig| rig_monitor(rig, radio_frequency, display.clone(), keyboard_done.clone()));
     let (transmit_tx, transmit_rx) = mpsc::sync_channel::<String>(1);
     let transmit_busy = Arc::new(AtomicBool::new(false));
     let transmit_abort = Shutdown::default();
@@ -322,8 +321,7 @@ fn run(config: Config) -> io::Result<()> {
     };
     if keyboard.is_some() {
         if let Some(display) = &display {
-            lock_display(display)?
-                .enable_input();
+            lock_display(display)?.enable_input();
         }
     }
     let callsign_thread = if config.callsigns {
@@ -360,7 +358,14 @@ fn run(config: Config) -> io::Result<()> {
     });
 
     let output = thread::spawn(move || {
-        run_output(decoded_rx, output_display, output_wpm, corrector, status, output_stop)
+        run_output(
+            decoded_rx,
+            output_display,
+            output_wpm,
+            corrector,
+            status,
+            output_stop,
+        )
     });
     let meter_wpm = Arc::clone(&wpm);
     let meter = thread::spawn(move || run_meter(level_rx, display, meter_wpm, status));
@@ -387,7 +392,9 @@ fn run(config: Config) -> io::Result<()> {
         .unwrap_or_else(|_| Err(io::Error::other("thread decoder interrotto")));
     keyboard_done.request();
     if let Some(thread) = rig_thread {
-        thread.join().map_err(|_| io::Error::other("thread radio interrotto"))?;
+        thread
+            .join()
+            .map_err(|_| io::Error::other("thread radio interrotto"))?;
     }
     if let Some(thread) = callsign_thread {
         thread
@@ -433,9 +440,9 @@ mod tests {
     use super::*;
     use crate::audio::decode_audio;
     use crate::correction::Job;
-    use std::io::Read;
     use crate::output::{submit, window_bounds};
     use std::f64::consts::PI;
+    use std::io::Read;
     use std::path::PathBuf;
 
     #[test]
@@ -490,9 +497,28 @@ mod tests {
         let text = "CQ CQ DE S9A TEST CQ CQ DE S59A TEST CQ CQ DE S59A TEST";
         for character in text.chars() {
             buffer.push(character);
-            while submit(&jobs, &mut buffer, &mut start, &mut previous, false, false, &None).unwrap() {}
+            while submit(
+                &jobs,
+                &mut buffer,
+                &mut start,
+                &mut previous,
+                false,
+                false,
+                &None,
+            )
+            .unwrap()
+            {}
         }
-        submit(&jobs, &mut buffer, &mut start, &mut previous, true, false, &None).unwrap();
+        submit(
+            &jobs,
+            &mut buffer,
+            &mut start,
+            &mut previous,
+            true,
+            false,
+            &None,
+        )
+        .unwrap();
         drop(jobs);
         let jobs: Vec<Job> = receiver.iter().collect();
         assert!(jobs.len() >= 2);
@@ -561,9 +587,9 @@ mod tests {
             let count = config.rate as usize * milliseconds / 1000;
             for _ in 0..count {
                 let sample = if tone {
-                    (12000.0 * (2.0 * PI * 600.0 * (audio.len() / 2) as f64
-                        / f64::from(config.rate))
-                    .sin()) as i16
+                    (12000.0
+                        * (2.0 * PI * 600.0 * (audio.len() / 2) as f64 / f64::from(config.rate))
+                            .sin()) as i16
                 } else {
                     0
                 };
@@ -609,9 +635,9 @@ mod tests {
             let count = config.rate as usize * milliseconds / 1000;
             for _ in 0..count {
                 let sample = if tone {
-                    (12000.0 * (2.0 * PI * 600.0 * (audio.len() / 2) as f64
-                        / f64::from(config.rate))
-                    .sin()) as i16
+                    (12000.0
+                        * (2.0 * PI * 600.0 * (audio.len() / 2) as f64 / f64::from(config.rate))
+                            .sin()) as i16
                 } else {
                     0
                 };
@@ -621,7 +647,13 @@ mod tests {
         // "E K E": K is -.-  (dot 60 ms, 20 WPM)
         segment(true, 60);
         segment(false, 420);
-        for (tone, ms) in [(true, 180), (false, 60), (true, 60), (false, 60), (true, 180)] {
+        for (tone, ms) in [
+            (true, 180),
+            (false, 60),
+            (true, 60),
+            (false, 60),
+            (true, 180),
+        ] {
             segment(tone, ms);
         }
         segment(false, 420);
@@ -701,7 +733,8 @@ mod tests {
             let mut segment = |tone: bool, units: usize| {
                 for _ in 0..(9600 / wpm) * units {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    let noise = (seed >> 16) as i32 * (noise_amplitude * 2) / 65_535 - noise_amplitude;
+                    let noise =
+                        (seed >> 16) as i32 * (noise_amplitude * 2) / 65_535 - noise_amplitude;
                     let signal = if tone {
                         10_000.0
                             * (2.0 * PI * tone_frequency * (audio.len() / 2) as f64 / 8000.0).sin()

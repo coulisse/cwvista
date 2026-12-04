@@ -1,7 +1,7 @@
 //! Keyboard thread: tuning keys, TX input line, macros and Esc.
 
-use crate::shutdown::Shutdown;
 use crate::output::{lock_display, DisplayHandle};
+use crate::shutdown::Shutdown;
 use crate::{transmit, tuning};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -17,8 +17,15 @@ impl Rig {
     fn command(&self, command: &str, timeout: Duration) -> io::Result<Vec<String>> {
         let operation = command.split_whitespace().next().unwrap_or(command);
         let context = |action: &str, error: io::Error| {
-            let timeout = matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
-            let kind = if timeout { io::ErrorKind::TimedOut } else { error.kind() };
+            let timeout = matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            );
+            let kind = if timeout {
+                io::ErrorKind::TimedOut
+            } else {
+                error.kind()
+            };
             io::Error::new(
                 kind,
                 if timeout {
@@ -40,7 +47,11 @@ impl Rig {
         let mut lines = Vec::new();
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).map_err(|error| context("waiting for response", error))? == 0 {
+            if reader
+                .read_line(&mut line)
+                .map_err(|error| context("waiting for response", error))?
+                == 0
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "risposta rigctld incompleta",
@@ -60,7 +71,10 @@ impl Rig {
                     } else {
                         io::ErrorKind::Other
                     };
-                    return Err(io::Error::new(kind, format!("Hamlib {command}: RPRT {code}")));
+                    return Err(io::Error::new(
+                        kind,
+                        format!("Hamlib {command}: RPRT {code}"),
+                    ));
                 }
                 return Ok(lines);
             }
@@ -76,7 +90,10 @@ impl Rig {
             .or_else(|| lines.get(1).map(String::as_str))
             .map(|value| value.trim().to_owned())
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("risposta Hamlib senza {key}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("risposta Hamlib senza {key}"),
+                )
             })
     }
 
@@ -121,7 +138,9 @@ impl Rig {
         let speed: u32 = self
             .value("get_level KEYSPD", "Level Value:")?
             .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "velocita CW radio non valida"))?;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "velocita CW radio non valida")
+            })?;
         if !(5..=100).contains(&speed) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -188,7 +207,9 @@ mod tests {
             for (expected, response) in script {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
                 assert_eq!(request.trim_end(), format!("+\\{expected}"));
                 stream.write_all(response.as_bytes()).unwrap();
             }
@@ -221,7 +242,9 @@ mod tests {
             assert_eq!(request, "+\\get_freq\n");
             thread::sleep(Duration::from_millis(150));
         });
-        let error = rig.command("get_freq", Duration::from_millis(30)).unwrap_err();
+        let error = rig
+            .command("get_freq", Duration::from_millis(30))
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let message = error.to_string();
         assert!(message.contains(&rig.address.to_string()));
@@ -233,13 +256,25 @@ mod tests {
     #[test]
     fn reads_strength_and_reports_unsupported_and_invalid_values() {
         let (rig, worker) = server(vec![
-            ("get_level STRENGTH", "get_level: STRENGTH\nLevel Value: -12\nRPRT 0\n"),
+            (
+                "get_level STRENGTH",
+                "get_level: STRENGTH\nLevel Value: -12\nRPRT 0\n",
+            ),
             ("get_level STRENGTH", "get_level: STRENGTH\nRPRT -11\n"),
-            ("get_level STRENGTH", "get_level: STRENGTH\nnot-a-number\nRPRT 0\n"),
+            (
+                "get_level STRENGTH",
+                "get_level: STRENGTH\nnot-a-number\nRPRT 0\n",
+            ),
         ]);
         assert_eq!(rig.strength().unwrap(), -12);
-        assert_eq!(rig.strength().unwrap_err().kind(), io::ErrorKind::Unsupported);
-        assert_eq!(rig.strength().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            rig.strength().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            rig.strength().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         worker.join().unwrap();
     }
 
@@ -249,7 +284,11 @@ mod tests {
             ("get_mode", "get_mode:\nMode: CW\nPassband: 500\nRPRT 0\n"),
             ("get_func FBKIN", "get_func: FBKIN\n0\nRPRT 0\n"),
         ]);
-        assert!(rig.transmit("CQ", &AtomicBool::new(false), |_| Ok(())).unwrap_err().to_string().contains("full break-in"));
+        assert!(rig
+            .transmit("CQ", &AtomicBool::new(false), |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("full break-in"));
         worker.join().unwrap();
     }
 
@@ -307,7 +346,8 @@ mod tests {
         rig.transmit("E", &AtomicBool::new(false), |c| {
             output.push(c);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(output, "E");
         worker.join().unwrap();
     }

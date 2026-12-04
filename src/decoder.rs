@@ -128,7 +128,11 @@ impl Detector {
             true
         };
         if !self.tone {
-            let rate = if magnitude > self.off_level { 200.0 } else { 50.0 };
+            let rate = if magnitude > self.off_level {
+                200.0
+            } else {
+                50.0
+            };
             self.off_level += (magnitude - self.off_level) / rate;
             self.off_level = self.off_level.max(self.floor / NR_SNR);
         }
@@ -148,7 +152,8 @@ impl Detector {
     /// that side.
     fn tone_offset(&self) -> ToneOffset {
         let level = |coeff: f64| {
-            self.measure(&self.center_window, self.center_window_sum, coeff).0
+            self.measure(&self.center_window, self.center_window_sum, coeff)
+                .0
         };
         let [below, target, above] = self.center_coeffs;
         let (target, below, above) = (level(target), level(below), level(above));
@@ -180,7 +185,9 @@ impl Detector {
         let mut q2 = 0.0;
         let mut weighted_sum = 0.0;
         let mut weighted_power = 0.0;
-        for (value, window) in self.history.iter()
+        for (value, window) in self
+            .history
+            .iter()
             .skip(self.history.len() - window.len())
             .zip(window)
         {
@@ -190,8 +197,7 @@ impl Detector {
             weighted_sum += value * window;
             weighted_power += value * value * window;
         }
-        let magnitude =
-            2.0 * (q1 * q1 + q2 * q2 - coeff * q1 * q2).max(0.0).sqrt() / window_sum;
+        let magnitude = 2.0 * (q1 * q1 + q2 * q2 - coeff * q1 * q2).max(0.0).sqrt() / window_sum;
         let mean = weighted_sum / window_sum;
         let rms = (weighted_power / window_sum - mean * mean).max(0.0).sqrt();
         (magnitude, rms)
@@ -254,9 +260,8 @@ impl Decoder {
                     }
                 }
                 self.emit_gaps(transition, &mut output);
-                self.pending_word |= gap >= self.dot * 5.0
-                    && !self.emitted_word
-                    && self.emitted_letter;
+                self.pending_word |=
+                    gap >= self.dot * 5.0 && !self.emitted_word && self.emitted_letter;
             } else {
                 let duration = transition - self.state_since;
                 if duration >= (self.dot * 0.4).min(0.012) {
@@ -337,9 +342,17 @@ impl Decoder {
 
     fn emit_letter(&mut self, output: &mut Vec<Decoded>) {
         if !self.pulses.is_empty() {
-            let code: String = self.pulses.iter().map(|duration| {
-                if *duration >= self.dot * 2.0 { '-' } else { '.' }
-            }).collect();
+            let code: String = self
+                .pulses
+                .iter()
+                .map(|duration| {
+                    if *duration >= self.dot * 2.0 {
+                        '-'
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
             output.push(Decoded {
                 character: translate(&code).unwrap_or('?'),
                 wpm: self.wpm(),
@@ -433,11 +446,7 @@ mod tests {
     }
 
     /// Feed a continuous tone in 4 ms blocks, like the real capture loop.
-    fn feed_tone(
-        detector: &mut Detector,
-        frequency: f64,
-        seconds: f64,
-    ) -> Option<ToneOffset> {
+    fn feed_tone(detector: &mut Detector, frequency: f64, seconds: f64) -> Option<ToneOffset> {
         let total = (8000.0 * seconds) as usize;
         let mut result = None;
         for start in (0..total).step_by(32) {
@@ -474,10 +483,16 @@ mod tests {
     #[test]
     fn offset_follows_frequency_changes_and_silence() {
         let mut detector = Detector::new(8000, 684.0, 0.01);
-        assert_eq!(feed_tone(&mut detector, 684.0, 0.4), Some(ToneOffset::Centered));
+        assert_eq!(
+            feed_tone(&mut detector, 684.0, 0.4),
+            Some(ToneOffset::Centered)
+        );
         detector.set_frequency(600.0);
         assert_eq!(detector.offset(), None);
-        assert_eq!(feed_tone(&mut detector, 684.0, 0.4), Some(ToneOffset::Higher));
+        assert_eq!(
+            feed_tone(&mut detector, 684.0, 0.4),
+            Some(ToneOffset::Higher)
+        );
         detector.process(&[0; 800]);
         assert_eq!(detector.offset(), None);
     }
@@ -599,7 +614,9 @@ mod tests {
             detector.set_noise_filter(enabled);
             let mut decoder = Decoder::new(20.0);
             noise
-                .as_chunks::<32>().0.iter()
+                .as_chunks::<32>()
+                .0
+                .iter()
                 .enumerate()
                 .map(|(i, block)| {
                     let (_, tone) = detector.process(block);
@@ -609,7 +626,10 @@ mod tests {
         };
         let unfiltered = decoded_count(false);
         let filtered = decoded_count(true);
-        assert!(unfiltered > 10, "noise did not trigger the decoder: {unfiltered}");
+        assert!(
+            unfiltered > 10,
+            "noise did not trigger the decoder: {unfiltered}"
+        );
         assert!(
             filtered * 2 < unfiltered,
             "NR decoded {filtered} characters versus {unfiltered} without NR"
@@ -646,11 +666,23 @@ mod tests {
         let mut decoder = Decoder::new(20.0);
         let mut output = String::new();
         for (tone, time) in [
-            (true, 0.1), (true, 0.108), (false, 0.108), (false, 0.116),
-            (false, 0.8), (true, 0.9), (true, 0.908), (false, 0.96),
-            (false, 0.968), (false, 1.2),
+            (true, 0.1),
+            (true, 0.108),
+            (false, 0.108),
+            (false, 0.116),
+            (false, 0.8),
+            (true, 0.9),
+            (true, 0.908),
+            (false, 0.96),
+            (false, 0.968),
+            (false, 1.2),
         ] {
-            output.extend(decoder.update(tone, time).into_iter().map(|item| item.character));
+            output.extend(
+                decoder
+                    .update(tone, time)
+                    .into_iter()
+                    .map(|item| item.character),
+            );
         }
         assert_eq!(output, "E");
         assert!((18..=22).contains(&decoder.wpm()));
@@ -661,12 +693,27 @@ mod tests {
         let mut decoder = Decoder::new(20.0);
         let mut output = String::new();
         for (tone, time) in [
-            (true, 0.1), (true, 0.108), (false, 0.16), (false, 0.168),
-            (false, 0.35), (true, 0.36), (true, 0.368), (false, 0.368),
-            (false, 0.376), (true, 0.55), (true, 0.558), (false, 0.61),
-            (false, 0.618), (false, 0.8),
+            (true, 0.1),
+            (true, 0.108),
+            (false, 0.16),
+            (false, 0.168),
+            (false, 0.35),
+            (true, 0.36),
+            (true, 0.368),
+            (false, 0.368),
+            (false, 0.376),
+            (true, 0.55),
+            (true, 0.558),
+            (false, 0.61),
+            (false, 0.618),
+            (false, 0.8),
         ] {
-            output.extend(decoder.update(tone, time).into_iter().map(|item| item.character));
+            output.extend(
+                decoder
+                    .update(tone, time)
+                    .into_iter()
+                    .map(|item| item.character),
+            );
         }
         assert_eq!(output, "E E");
     }
@@ -679,13 +726,25 @@ mod tests {
         for index in 0..4 {
             let start = 0.2 + index as f64 * dot * 4.0;
             for (tone, time) in [
-                (true, start), (true, start + 0.008),
-                (false, start + dot), (false, start + dot + 0.008),
+                (true, start),
+                (true, start + 0.008),
+                (false, start + dot),
+                (false, start + dot + 0.008),
             ] {
-                output.extend(decoder.update(tone, time).into_iter().map(|item| item.character));
+                output.extend(
+                    decoder
+                        .update(tone, time)
+                        .into_iter()
+                        .map(|item| item.character),
+                );
             }
         }
-        output.extend(decoder.update(false, 1.0).into_iter().map(|item| item.character));
+        output.extend(
+            decoder
+                .update(false, 1.0)
+                .into_iter()
+                .map(|item| item.character),
+        );
         assert_eq!(output, "EEEE");
     }
 

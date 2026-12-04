@@ -56,9 +56,19 @@ fn synthetic_cw(
     mut seed: u32,
 ) -> Vec<u8> {
     let codes = [
-        ('C', "-.-."), ('Q', "--.-"), ('T', "-"), ('E', "."), ('S', "..."),
-        ('D', "-.."), ('I', ".."), ('Z', "--.."), ('1', ".----"),
-        ('A', ".-"), ('B', "-..."), ('5', "....."), ('9', "----."),
+        ('C', "-.-."),
+        ('Q', "--.-"),
+        ('T', "-"),
+        ('E', "."),
+        ('S', "..."),
+        ('D', "-.."),
+        ('I', ".."),
+        ('Z', "--.."),
+        ('1', ".----"),
+        ('A', ".-"),
+        ('B', "-..."),
+        ('5', "....."),
+        ('9', "----."),
     ];
     let rate = 8000;
     let dot = (rate as f64 * 1.2 / wpm).round() as usize;
@@ -81,8 +91,8 @@ fn synthetic_cw(
                 0.0
             };
             let qrm = interferer * (2.0 * PI * 700.0 * position as f64 / rate as f64).sin();
-            let sample = ((signal + qrm + noise * random) * 32767.0)
-                .clamp(-32768.0, 32767.0) as i16;
+            let sample =
+                ((signal + qrm + noise * random) * 32767.0).clamp(-32768.0, 32767.0) as i16;
             samples.extend_from_slice(&sample.to_le_bytes());
             position += 1;
         }
@@ -143,7 +153,11 @@ fn decoder_tracks_speed_changes_between_words() {
         input.extend(synthetic_cw(speed, 0.0, 0.0, 600.0, 0.0, 123));
     }
     let output = run_with_input(&["--stdin", "--frequency", "600", "--wpm", "20"], &input);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "CQ TEST DE IZ1ABC 599 CQ TEST DE IZ1ABC 599 CQ TEST DE IZ1ABC 599 CQ TEST DE IZ1ABC 599"
@@ -285,7 +299,11 @@ fn toml_config_decodes_audio_and_uses_defaults() {
         "stdin = true\nstatus = true\noutput-device = 'null'\nfrequency = 600\nwpm = 20\nmycallsign = 'iz1aaa'\n",
     );
     let output = run_with_input(&["--config", config.path()], &audio(8000, 20.0));
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(output.stdout, b"SOS SOS");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Livello:"));
 }
@@ -330,7 +348,11 @@ fn config_rejects_bad_files_and_invalid_values() {
         let config = TestConfig::new(contents);
         let output = run_with_input(&["--config", config.path()], &[]);
         assert!(!output.status.success(), "{contents}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{contents}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{contents}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -341,14 +363,20 @@ fn toml_config_passes_ollama_settings_to_the_worker() {
         r#"{"response":"CQ CQ","done":true,"done_reason":"stop"}"#,
     );
     let prompt = serde_json::to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/custom-prompt.md"
-    )).unwrap();
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/custom-prompt.md"
+    ))
+    .unwrap();
     let config = TestConfig::new(&format!(
         "stdin = true\nollama = true\nollama-model = 'qwen2.5:7b'\nollama-port = {port}\nollama-prompt = {prompt}\n"
     ));
     let output = run_with_input(&["--config", config.path()], &audio(8000, 20.0));
     let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(output.stdout, b"CQ CQ");
     assert_eq!(request["model"], "qwen2.5:7b");
     assert_eq!(request["system"], "Prompt personalizzato per la prova.\n");
@@ -792,7 +820,11 @@ fn ollama_disconnect_after_preflight_preserves_received_text() {
         &audio(8000, 20.0),
     );
     server.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(output.stdout, b"SOS SOS");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Ollama"));
@@ -830,7 +862,8 @@ fn mock_ollama_recovering() -> (u16, thread::JoinHandle<usize>) {
                 "response": body["prompt"].as_str().unwrap().replace("SOS", "S0S"),
                 "done": true,
                 "done_reason": "stop"
-            }).to_string();
+            })
+            .to_string();
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -855,7 +888,11 @@ fn ollama_retries_after_runtime_failure() {
         &input,
     );
     assert_eq!(server.join().unwrap(), 3);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!("{}{}", "SOS ".repeat(4), "S0S ".repeat(11) + "S0S")
@@ -1045,10 +1082,22 @@ fn debug_log_contains_actual_request_and_response_and_appends() {
 #[test]
 fn rejected_ollama_responses_preserve_text_and_later_windows_continue() {
     for (response, warning) in [
-        (r#"{"response":"TRUNCATED","done":true,"done_reason":"length"}"#, "risposta Ollama incompleta"),
-        (r#"{"response":"REST哈达？ハーマY","done":true,"done_reason":"stop"}"#, "correzione Ollama non valida"),
-        (r#"{"response":"","done":true,"done_reason":"stop"}"#, "correzione Ollama non valida"),
-        (r#"{"done":true,"done_reason":"stop"}"#, "correzione Ollama non valida"),
+        (
+            r#"{"response":"TRUNCATED","done":true,"done_reason":"length"}"#,
+            "risposta Ollama incompleta",
+        ),
+        (
+            r#"{"response":"REST哈达？ハーマY","done":true,"done_reason":"stop"}"#,
+            "correzione Ollama non valida",
+        ),
+        (
+            r#"{"response":"","done":true,"done_reason":"stop"}"#,
+            "correzione Ollama non valida",
+        ),
+        (
+            r#"{"done":true,"done_reason":"stop"}"#,
+            "correzione Ollama non valida",
+        ),
         ("{invalid json", "correzione Ollama non valida"),
     ] {
         assert_rejected_response_recovers(response, warning);
@@ -1109,7 +1158,10 @@ fn assert_rejected_response_recovers(first_response: &'static str, warning: &str
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), ["SOS SOS"; 8].join(" "));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        ["SOS SOS"; 8].join(" ")
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains(warning));
 }
 
@@ -1132,7 +1184,6 @@ fn debug_log_requires_ollama_and_a_writable_path() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("impossibile aprire il log Ollama"));
 }
-
 
 /// Real recording from the line-in (CW QSO, tone about 684 Hz, noisy).
 /// The transmitted text is unknown, so this only checks stable fragments of

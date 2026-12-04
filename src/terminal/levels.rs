@@ -25,7 +25,10 @@ impl Display {
 
     pub(super) fn update_signal_history(&mut self, samples: &[(Instant, f64)]) {
         for &sample in samples {
-            if self.signal_history_since.is_some_and(|since| sample.0 <= since) {
+            if self
+                .signal_history_since
+                .is_some_and(|since| sample.0 <= since)
+            {
                 continue;
             }
             self.signal_history.push_back(sample);

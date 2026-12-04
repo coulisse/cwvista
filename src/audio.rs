@@ -153,9 +153,7 @@ pub fn decode_audio(
                         }
                     }
                     emit(&events, OutputEvent::TransmitStart(text.clone()))?;
-                    let mut on_character = |c| {
-                        emit(&events, OutputEvent::Transmitted(c))
-                    };
+                    let mut on_character = |c| emit(&events, OutputEvent::Transmitted(c));
                     // The transmitters watch one flag: raised by Esc or by shutdown.
                     let stop = Shutdown::default();
                     let finished = Arc::new(AtomicBool::new(false));
@@ -164,9 +162,7 @@ pub fn decode_audio(
                         let (global_stop, abort) = (global_stop.clone(), abort.clone());
                         thread::spawn(move || {
                             while !finished.load(Ordering::Relaxed) {
-                                if global_stop.is_requested()
-                                    || abort.is_requested()
-                                {
+                                if global_stop.is_requested() || abort.is_requested() {
                                     stop.request();
                                     break;
                                 }
@@ -178,7 +174,12 @@ pub fn decode_audio(
                         rig.transmit(&text, stop.as_atomic(), &mut on_character)
                     } else {
                         transmit::transmit(
-                            &text, freq, wpm.load(Ordering::Relaxed), rate, &device, stop.as_atomic(),
+                            &text,
+                            freq,
+                            wpm.load(Ordering::Relaxed),
+                            rate,
+                            &device,
+                            stop.as_atomic(),
                             on_character,
                         )
                     };

@@ -53,10 +53,13 @@ impl Job {
     /// True when the new text holds only static-like letters (the short Morse ones: E I S H T A N M D), `?`
     /// and spaces: the model would just invent words, so it is not asked.
     pub fn is_noise_only(&self) -> bool {
-        self.text
-            .chars()
-            .skip(self.context_chars)
-            .all(|c| c.is_whitespace() || matches!(c.to_ascii_uppercase(), 'E' | 'I' | 'S' | 'H' | 'T' | 'A' | 'N' | 'M' | 'D' | '?'))
+        self.text.chars().skip(self.context_chars).all(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c.to_ascii_uppercase(),
+                    'E' | 'I' | 'S' | 'H' | 'T' | 'A' | 'N' | 'M' | 'D' | '?'
+                )
+        })
     }
 
     fn original_reply(&self, warning: Option<ResponseWarning>) -> Reply {
@@ -317,7 +320,11 @@ fn corrected_prefix(original: &str, corrected: &str, commit_chars: usize) -> io:
         .copied()
         .filter(|&j| !ends_at_space || after[j - 1].is_whitespace())
         .collect::<Vec<_>>();
-    let pool = if aligned.is_empty() { candidates } else { aligned };
+    let pool = if aligned.is_empty() {
+        candidates
+    } else {
+        aligned
+    };
     let boundary = pool
         .into_iter()
         .min_by_key(|&j| {

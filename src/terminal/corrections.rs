@@ -83,9 +83,8 @@ impl Display {
                     .map(str::to_owned);
                 if let (Some(old_name), Some(new_name)) = (old_name, new_name) {
                     if !old_name.eq_ignore_ascii_case(&new_name) {
-                        self.callsign_corrections.retain(|(old, _)| {
-                            !old.eq_ignore_ascii_case(&old_name)
-                        });
+                        self.callsign_corrections
+                            .retain(|(old, _)| !old.eq_ignore_ascii_case(&old_name));
                         self.callsign_corrections.push((old_name, new_name));
                     }
                 }

@@ -137,7 +137,11 @@ fn segments(text: &str) -> Vec<Segment> {
 }
 
 pub fn duration_units(text: &str) -> u64 {
-    segments(text).iter().map(|segment| u64::from(segment.units)).sum::<u64>() + 7
+    segments(text)
+        .iter()
+        .map(|segment| u64::from(segment.units))
+        .sum::<u64>()
+        + 7
 }
 
 // Round cumulative positions, rather than each segment, to avoid timing drift.

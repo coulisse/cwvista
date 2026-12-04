@@ -3,14 +3,14 @@
 use crate::correction;
 use crate::correction::{Corrector, Job, Phase, Reply, Status};
 use crate::decoder::Decoded;
+use crate::shutdown::Shutdown;
 use crate::terminal;
 use std::env;
 use std::io::{self, Write};
-use crate::shutdown::Shutdown;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Jobs waiting for Ollama beyond which new text skips correction.
@@ -47,8 +47,7 @@ pub fn write_character(
     wpm: &AtomicU32,
 ) -> io::Result<()> {
     if let Some(display) = display {
-        lock_display(display)?
-            .character(item.character, item.wpm)?;
+        lock_display(display)?.character(item.character, item.wpm)?;
     } else {
         let stdout = io::stdout();
         let mut stdout = stdout.lock();
@@ -104,7 +103,15 @@ impl Windows {
         bypass: bool,
         display: &Option<DisplayHandle>,
     ) -> io::Result<bool> {
-        submit(jobs, &mut self.buffer, &mut self.start, &mut self.previous, false, bypass, display)
+        submit(
+            jobs,
+            &mut self.buffer,
+            &mut self.start,
+            &mut self.previous,
+            false,
+            bypass,
+            display,
+        )
     }
 
     /// Send whatever is waiting, even a short block.
@@ -114,7 +121,15 @@ impl Windows {
         bypass: bool,
         display: &Option<DisplayHandle>,
     ) -> io::Result<bool> {
-        submit(jobs, &mut self.buffer, &mut self.start, &mut self.previous, true, bypass, display)
+        submit(
+            jobs,
+            &mut self.buffer,
+            &mut self.start,
+            &mut self.previous,
+            true,
+            bypass,
+            display,
+        )
     }
 }
 
@@ -162,8 +177,7 @@ pub fn submit(
         .map_err(|_| io::Error::other("thread Ollama terminato"))?;
     if is_request {
         if let Some(display) = display {
-            lock_display(display)?
-                .pending(*start, window_end)?;
+            lock_display(display)?.pending(*start, window_end)?;
         }
     }
     let byte_end = text
@@ -220,8 +234,7 @@ pub fn report_ollama_status(
     error_detail: Option<&str>,
 ) -> io::Result<()> {
     if let Some(display) = display {
-        lock_display(display)?
-            .ollama_status(status)
+        lock_display(display)?.ollama_status(status)
     } else if status.phase == Phase::Incomplete {
         writeln!(
             io::stderr().lock(),
@@ -233,7 +246,10 @@ pub fn report_ollama_status(
             "cwvista: correzione Ollama non valida; testo originale conservato"
         )
     } else if let Some(error) = error_detail {
-        writeln!(io::stderr().lock(), "cwvista: {error}; testo originale conservato")
+        writeln!(
+            io::stderr().lock(),
+            "cwvista: {error}; testo originale conservato"
+        )
     } else if log_status && status.phase == Phase::Working {
         writeln!(io::stderr().lock(), "AI: elaborazione")
     } else {
@@ -275,7 +291,8 @@ pub fn correcting_output(
             }
             if is_request {
                 status.phase = Phase::Working;
-                if let Err(error) = report_ollama_status(status, &worker_display, log_status, None) {
+                if let Err(error) = report_ollama_status(status, &worker_display, log_status, None)
+                {
                     let _ = reply_tx.send(Err(error));
                     break;
                 }
@@ -344,26 +361,29 @@ pub fn correcting_output(
             Ok(OutputEvent::Boundary(ack)) => {
                 // Transmission must not wait for the model: replies are applied
                 // later by source position, so the screen order stays correct.
-                pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
+                pending +=
+                    usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 windows.previous.clear();
                 ack.send(())
                     .map_err(|_| io::Error::other("thread trasmissione terminato"))?;
             }
             Ok(OutputEvent::Pause) => {
-                pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
+                pending +=
+                    usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 if let Some(display) = &display {
-                    lock_display(display)?
-                        .receive_pause()?;
+                    lock_display(display)?.receive_pause()?;
                 }
             }
             Ok(event) => transmit_event(event, &display)?,
             Err(RecvTimeoutError::Timeout) => {
                 if last_character.elapsed() >= Duration::from_secs(2) {
-                    pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
+                    pending +=
+                        usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                pending += usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
+                pending +=
+                    usize::from(windows.flush(&jobs, pending >= MAX_PENDING_JOBS, &display)?);
                 break;
             }
         }
@@ -392,9 +412,8 @@ pub fn correcting_output(
 
 pub fn ollama_installed() -> bool {
     env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|dir| {
-            std::fs::metadata(dir.join("ollama")).is_ok_and(|meta| meta.is_file())
-        })
+        env::split_paths(&path)
+            .any(|dir| std::fs::metadata(dir.join("ollama")).is_ok_and(|meta| meta.is_file()))
     })
 }
 

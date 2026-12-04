@@ -110,12 +110,13 @@ fn build_macros(
         let expanded = if text.to_ascii_uppercase().contains("{MYCALL}") {
             let callsign = mycallsign
                 .ok_or_else(|| format!("macro '{key}': {{MYCALL}} richiede mycallsign"))?;
-            text.replace("{MYCALL}", callsign).replace("{mycall}", callsign)
+            text.replace("{MYCALL}", callsign)
+                .replace("{mycall}", callsign)
         } else {
             text.clone()
         };
-        let normalized = transmit::normalize(&expanded)
-            .map_err(|error| format!("macro '{key}': {error}"))?;
+        let normalized =
+            transmit::normalize(&expanded).map_err(|error| format!("macro '{key}': {error}"))?;
         if normalized.len() > 512 {
             return Err(format!("macro '{key}': massimo 512 caratteri"));
         }
@@ -177,7 +178,9 @@ pub fn parse_args() -> Result<Option<Config>, String> {
                     "--ollama-debug" => config.ollama_debug = Some(value.into()),
                     "--rigctld" => {
                         config.rigctld = Some(
-                            value.parse().map_err(|_| format!("{arg}: usare IP:PORTA numerico"))?,
+                            value
+                                .parse()
+                                .map_err(|_| format!("{arg}: usare IP:PORTA numerico"))?,
                         );
                     }
                     "--ollama-port" => {
@@ -273,7 +276,8 @@ ollama-prompt = "prompt.md"
 ollama-debug = "debug.log"
 rigctld = "127.0.0.1:4532"
 "#,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(config.device, "hw:1,0");
         assert_eq!(config.output_device, "hw:2,0");
         assert!(config.stdin && config.status && config.callsigns && config.ollama);
@@ -292,10 +296,16 @@ rigctld = "127.0.0.1:4532"
     #[test]
     fn macros_expand_mycallsign_and_validate_keys() {
         let map = |items: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
-            items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+            items
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
         };
         let texts = build_macros(
-            &map(&[("f1", "cq cq de {MYCALL} {MYCALL} k"), ("F12", "73 de {mycall} sk")]),
+            &map(&[
+                ("f1", "cq cq de {MYCALL} {MYCALL} k"),
+                ("F12", "73 de {mycall} sk"),
+            ]),
             Some("IZ1ABC"),
         )
         .unwrap();
@@ -312,10 +322,9 @@ rigctld = "127.0.0.1:4532"
 
     #[test]
     fn macros_load_from_the_toml_config() {
-        let config: Config = toml::from_str(
-            "mycallsign = \"IZ1ABC\"\n[macros]\nf1 = \"CQ DE {MYCALL} K\"\n",
-        )
-        .unwrap();
+        let config: Config =
+            toml::from_str("mycallsign = \"IZ1ABC\"\n[macros]\nf1 = \"CQ DE {MYCALL} K\"\n")
+                .unwrap();
         let texts = build_macros(&config.macros, config.mycallsign.as_deref()).unwrap();
         assert_eq!(texts[0].as_deref(), Some("CQ DE IZ1ABC K"));
     }

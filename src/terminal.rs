@@ -89,7 +89,11 @@ fn radio_meter(strength: RadioStrength) -> String {
     match strength {
         RadioStrength::Measured(db) => {
             let filled = ((db.clamp(-54, 60) + 54) as usize * RADIO_METER_WIDTH).div_ceil(114);
-            format!("{}{}", "█".repeat(filled), "░".repeat(RADIO_METER_WIDTH - filled))
+            format!(
+                "{}{}",
+                "█".repeat(filled),
+                "░".repeat(RADIO_METER_WIDTH - filled)
+            )
         }
         RadioStrength::Unavailable | RadioStrength::Unsupported => "─".repeat(RADIO_METER_WIDTH),
     }
@@ -215,7 +219,6 @@ impl Display {
         }
     }
 
-
     fn draw(&self) -> io::Result<()> {
         let (columns, rows) = terminal_size();
         let mut frame = Vec::new();
@@ -225,7 +228,6 @@ impl Display {
         output.write_all(&frame)?;
         output.flush()
     }
-
 }
 
 struct StatusLine<'a, W> {
@@ -262,11 +264,14 @@ impl<'a, W: Write> StatusLine<'a, W> {
 
 fn write_ai_indicator<W: Write>(status: &mut StatusLine<'_, W>, phase: Phase) -> io::Result<()> {
     status.write(" AI ", style::DIM)?;
-    status.write("●", match phase {
-        Phase::Working => style::OK,
-        Phase::Waiting | Phase::Ready => style::MUTED,
-        Phase::Incomplete | Phase::Invalid | Phase::Error => style::ERROR,
-    })
+    status.write(
+        "●",
+        match phase {
+            Phase::Working => style::OK,
+            Phase::Waiting | Phase::Ready => style::MUTED,
+            Phase::Incomplete | Phase::Invalid | Phase::Error => style::ERROR,
+        },
+    )
 }
 
 fn write_meter<W: Write>(status: &mut StatusLine<'_, W>, level: f64, peak: f64) -> io::Result<()> {
@@ -424,11 +429,16 @@ mod tests {
     #[test]
     fn clear_text_preserves_callsigns_and_rejects_stale_corrections() {
         let mut display = Display::new(true, 600.0);
-        display.text.extend("OLD".chars().enumerate().map(|(i, c)| {
-            (i as u64, c, TextStyle::Pending)
-        }));
+        display.text.extend(
+            "OLD"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Pending)),
+        );
         display.next_source = 3;
-        display.recent_callsigns.push(("IZ1ABC".into(), "info".into()));
+        display
+            .recent_callsigns
+            .push(("IZ1ABC".into(), "info".into()));
         display.noise_filter = true;
         display.screen_command(ScreenCommand::Clear);
         assert!(display.text.is_empty());
@@ -438,7 +448,10 @@ mod tests {
 
         display.text.push_back((3, 'N', TextStyle::Normal));
         assert!(!display.replace_text(0, 3, "OLD AGAIN"));
-        assert_eq!(display.text.iter().map(|(_, c, _)| c).collect::<String>(), "N");
+        assert_eq!(
+            display.text.iter().map(|(_, c, _)| c).collect::<String>(),
+            "N"
+        );
     }
 
     #[test]
@@ -447,7 +460,9 @@ mod tests {
         display.enable_callsigns();
         display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
         for c in "IZ1ABC ".chars() {
-            display.text.push_back((display.next_source, c, TextStyle::Normal));
+            display
+                .text
+                .push_back((display.next_source, c, TextStyle::Normal));
             display.next_source += 1;
         }
         display.update_callsigns();
@@ -460,7 +475,9 @@ mod tests {
         assert!(display.recent_callsigns.is_empty());
 
         for c in " IZ1ABC ".chars() {
-            display.text.push_back((display.next_source, c, TextStyle::Normal));
+            display
+                .text
+                .push_back((display.next_source, c, TextStyle::Normal));
             display.next_source += 1;
         }
         display.update_callsigns();
@@ -550,7 +567,10 @@ mod tests {
         display.transmitted('A').unwrap();
         display.transmitted(' ').unwrap();
         let during = render(&display);
-        assert!(during.contains("\x1b[1;38;5;198mA\x1b[0;95m B"), "{during:?}");
+        assert!(
+            during.contains("\x1b[1;38;5;198mA\x1b[0;95m B"),
+            "{during:?}"
+        );
         display.transmitted('B').unwrap();
         let after = render(&display);
         assert!(after.contains("\x1b[0;95mA \x1b[1;38;5;198mB"), "{after:?}");
@@ -571,7 +591,10 @@ mod tests {
         display.transmitted('C').unwrap();
         display.transmitted('Q').unwrap();
         let during = render(&display);
-        assert!(during.contains("\x1b[0;95mC\x1b[1;38;5;198mQ\x1b[0;95m DE"), "{during:?}");
+        assert!(
+            during.contains("\x1b[0;95mC\x1b[1;38;5;198mQ\x1b[0;95m DE"),
+            "{during:?}"
+        );
         display.transmit_end().unwrap();
         assert!(!render(&display).contains("38;5;198"));
     }
@@ -623,7 +646,8 @@ mod tests {
         let mut display = Display::new(false, 600.0);
         display.enable_input();
         display.input = Some("ABCDEFGHIJ".into());
-        for (cursor, visible, column) in [(0, "ABCDEFG", 5), (5, "ABCDEFG", 10), (10, "EFGHIJ", 11)] {
+        for (cursor, visible, column) in [(0, "ABCDEFG", 5), (5, "ABCDEFG", 10), (10, "EFGHIJ", 11)]
+        {
             display.input_cursor = cursor;
             let mut output = Vec::new();
             display.render(&mut output, 12, 4).unwrap();
@@ -660,7 +684,9 @@ mod tests {
     fn transmit_starts_and_ends_on_separate_lines() {
         let mut display = Display::new(false, 600.0);
         display.enable_input();
-        display.text.extend("RX".chars().map(|c| (0, c, TextStyle::Normal)));
+        display
+            .text
+            .extend("RX".chars().map(|c| (0, c, TextStyle::Normal)));
 
         display.transmit_start("TX").unwrap();
         display.transmitted('T').unwrap();
@@ -769,7 +795,10 @@ mod tests {
         display.callsign_error = None;
         display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
         display.text.extend(
-            "IZ1ABC ".chars().enumerate().map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+            "IZ1ABC "
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
         );
         display.update_callsigns();
         let mut output = Vec::new();
@@ -830,9 +859,10 @@ mod tests {
     fn repeated_callsign_reappears_and_moves_to_newest_row() {
         let mut display = Display::new(true, 600.0);
         display.enable_callsigns();
-        display.callsigns = Some(Database::parse(
-            "India:22:41:AS:20:-77:-5.5:VU:VU;Italy:15:28:EU:42:-12:-1:I:IZ;",
-        ).unwrap());
+        display.callsigns = Some(
+            Database::parse("India:22:41:AS:20:-77:-5.5:VU:VU;Italy:15:28:EU:42:-12:-1:I:IZ;")
+                .unwrap(),
+        );
         let mut source = 0;
         let mut append = |display: &mut Display, text: &str| {
             for c in text.chars() {
@@ -842,15 +872,23 @@ mod tests {
             display.update_callsigns();
         };
         let names = |display: &Display| {
-            display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" ")
+            display
+                .recent_callsigns
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
 
         append(&mut display, "VU2REC IZ1AAA IZ1BBB IZ1CCC ");
         assert_eq!(names(&display), "IZ1AAA IZ1BBB IZ1CCC");
         append(&mut display, "VU2REC ");
         assert_eq!(names(&display), "IZ1BBB IZ1CCC VU2REC");
-        assert!(display.callsign_marks[display.text.len() - 7..display.text.len() - 1]
-            .iter().all(|marked| *marked));
+        assert!(
+            display.callsign_marks[display.text.len() - 7..display.text.len() - 1]
+                .iter()
+                .all(|marked| *marked)
+        );
         display.update_callsigns();
         assert_eq!(names(&display), "IZ1BBB IZ1CCC VU2REC");
         append(&mut display, "IZ1BBB ");
@@ -864,21 +902,39 @@ mod tests {
         display.set_mycallsign(Some("iz1aaa".into()));
         display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
         let received = "IZ1BBB IZ1AAA IZ1AAAB IZ1AAA/P EA8/IZ1AAA ";
-        display.text.extend(received.chars().enumerate()
-            .map(|(i, c)| (i as u64, c, TextStyle::Normal)));
-        display.text.extend("IZ1AAA ".chars().map(|c| (u64::MAX, c, TextStyle::Transmitted)));
+        display.text.extend(
+            received
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        display.text.extend(
+            "IZ1AAA "
+                .chars()
+                .map(|c| (u64::MAX, c, TextStyle::Transmitted)),
+        );
         display.update_callsigns();
-        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<_> = display
+            .recent_callsigns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(names, ["IZ1BBB", "IZ1AAAB"]);
         let own_start = received.find("IZ1AAA ").unwrap();
-        assert!(display.callsign_marks[own_start..own_start + 6].iter().all(|marked| !marked));
+        assert!(display.callsign_marks[own_start..own_start + 6]
+            .iter()
+            .all(|marked| !marked));
         assert!(display.callsign_marks[received.find("IZ1AAAB").unwrap()]);
         let text: String = display.text.iter().map(|(_, c, _)| c).collect();
         assert_eq!(text, format!("{received}IZ1AAA "));
 
         assert!(display.replace_text(0, 6, "IZ1AAA"));
         display.update_callsigns();
-        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<_> = display
+            .recent_callsigns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(names, ["IZ1AAAB"]);
     }
 
@@ -900,7 +956,11 @@ mod tests {
                 .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
         );
         display.update_callsigns();
-        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<_> = display
+            .recent_callsigns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(names, ["IZ1BBB"]);
         let text: String = display.text.iter().map(|(_, c, _)| c).collect();
         assert_eq!(text, "IZ1AAA I1UBOW IZ1BBB ");
@@ -912,17 +972,29 @@ mod tests {
         display.enable_callsigns();
         display.callsigns = Some(Database::parse("Italy:15:28:EU:42:-12:-1:I:IZ;").unwrap());
         let text = "IZ1AAA IZ1BBB IZ1CCC ";
-        display.text.extend(text.chars().enumerate().map(|(i, c)| (i as u64, c, TextStyle::Normal)));
+        display.text.extend(
+            text.chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
         display.update_callsigns();
         let start = text.find("IZ1BBB").unwrap() as u64;
         assert!(display.mark_pending(start, start + 6));
         display.update_callsigns();
         assert!(display.replace_text(start, start + 6, "IZ1DDD"));
         display.update_callsigns();
-        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<_> = display
+            .recent_callsigns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(names, ["IZ1AAA", "IZ1DDD", "IZ1CCC"]);
         display.update_callsigns();
-        let names: Vec<_> = display.recent_callsigns.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<_> = display
+            .recent_callsigns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         assert_eq!(names, ["IZ1AAA", "IZ1DDD", "IZ1CCC"]);
     }
 
@@ -930,7 +1002,10 @@ mod tests {
     fn reserves_callsign_rows_even_when_empty_and_preserves_a_text_row() {
         let mut display = Display::new(false, 600.0);
         display.enable_callsigns();
-        display.callsign_info = vec!["CTY updated: not downloaded".into(), "CTY file: /tmp/cty.dat".into()];
+        display.callsign_info = vec![
+            "CTY updated: not downloaded".into(),
+            "CTY file: /tmp/cty.dat".into(),
+        ];
         let mut bytes = Vec::new();
         display.render(&mut bytes, 80, 8).unwrap();
         let rendered = String::from_utf8(bytes).unwrap();
@@ -1220,7 +1295,9 @@ mod tests {
         let mut display = Display::new(true, 600.0);
         display.set_mycallsign(Some("IU1BOW".into()));
         display.set_radio_frequency(Some(28049100));
-        display.update_ollama_status(Status { phase: Phase::Error });
+        display.update_ollama_status(Status {
+            phase: Phase::Error,
+        });
         for width in [23, 50, 60, 74, 75, 100] {
             let mut bytes = Vec::new();
             display.render(&mut bytes, width, 3).unwrap();
@@ -1266,7 +1343,10 @@ mod tests {
         assert_eq!(format_radio_strength(RadioStrength::Measured(99)), "S9+99");
         assert_eq!(format_radio_strength(RadioStrength::Measured(100)), "+100 ");
         assert_eq!(format_radio_strength(RadioStrength::Measured(999)), "+999 ");
-        assert_eq!(format_radio_strength(RadioStrength::Measured(1000)), ">+999");
+        assert_eq!(
+            format_radio_strength(RadioStrength::Measured(1000)),
+            ">+999"
+        );
         assert_eq!(format_radio_strength(RadioStrength::Unsupported), "S--  ");
         let mut display = Display::new(false, 600.0);
         display.set_radio_frequency(Some(28_049_100));
@@ -1333,7 +1413,11 @@ mod tests {
                 let mut output = Vec::new();
                 display.render(&mut output, width, 3).unwrap();
                 let output = String::from_utf8(output).unwrap();
-                let current = [output.find("Tone").unwrap(), output.find("NR").unwrap(), output.find("WPM").unwrap()];
+                let current = [
+                    output.find("Tone").unwrap(),
+                    output.find("NR").unwrap(),
+                    output.find("WPM").unwrap(),
+                ];
                 if let Some(expected) = positions {
                     assert_eq!(current, expected);
                 } else {
@@ -1358,7 +1442,18 @@ mod tests {
             let output = String::from_utf8(output).unwrap();
             let status = output.split("\x1b[2;1H").next().unwrap();
             assert!(!status.contains('│'));
-            for label in ["IU1BOW", "RF ", "28.049.10", "S. ", "S7", "Tone", "NR", "WPM", "AI", "TX"] {
+            for label in [
+                "IU1BOW",
+                "RF ",
+                "28.049.10",
+                "S. ",
+                "S7",
+                "Tone",
+                "NR",
+                "WPM",
+                "AI",
+                "TX",
+            ] {
                 assert!(status.contains(label), "missing {label}");
             }
             if rows == 3 {
@@ -1373,7 +1468,9 @@ mod tests {
         display.set_radio_frequency(Some(28_049_100));
         display.receiving_tone = true;
         display.tone_offset = Some(ToneOffset::Centered);
-        display.update_ollama_status(Status { phase: Phase::Working });
+        display.update_ollama_status(Status {
+            phase: Phase::Working,
+        });
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
         let output = String::from_utf8(output).unwrap();
@@ -1384,7 +1481,9 @@ mod tests {
 
         display.set_radio_frequency(None);
         display.receiving_tone = false;
-        display.update_ollama_status(Status { phase: Phase::Error });
+        display.update_ollama_status(Status {
+            phase: Phase::Error,
+        });
         let mut output = Vec::new();
         display.render(&mut output, 120, 8).unwrap();
         let output = String::from_utf8(output).unwrap();
@@ -1499,14 +1598,16 @@ mod tests {
             (now, 0.1),
         ]);
         assert_eq!(signal_graph(&history, now, 8), "▆▆▆▆▆▆▆▆");
-        assert!(signal_graph(&history, now + Duration::from_secs(2), 8).trim().is_empty());
+        assert!(signal_graph(&history, now + Duration::from_secs(2), 8)
+            .trim()
+            .is_empty());
 
-        let rising = VecDeque::from([
-            (now - Duration::from_millis(200), 0.0),
-            (now, 1.0),
-        ]);
+        let rising = VecDeque::from([(now - Duration::from_millis(200), 0.0), (now, 1.0)]);
         assert_eq!(signal_graph(&rising, now, 3), "▁▅█");
-        assert_eq!(signal_graph(&rising, now + Duration::from_millis(100), 5), " ▁▅█ ");
+        assert_eq!(
+            signal_graph(&rising, now + Duration::from_millis(100), 5),
+            " ▁▅█ "
+        );
 
         let mut display = Display::new(false, 600.0);
         let samples: Vec<_> = (0..70)
@@ -1622,7 +1723,9 @@ mod tests {
     fn wide_status_has_colored_meter_and_fits_with_ai_indicator() {
         let mut display = Display::new(true, 600.0);
         display.update_level(1.0, 1.0, Instant::now());
-        display.update_ollama_status(Status { phase: Phase::Working });
+        display.update_ollama_status(Status {
+            phase: Phase::Working,
+        });
         let mut bytes = Vec::new();
         display.render(&mut bytes, 60, 3).unwrap();
         let output = String::from_utf8(bytes).unwrap();

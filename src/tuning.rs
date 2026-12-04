@@ -81,7 +81,10 @@ pub fn parse_submission(input: &str) -> Submission<'_> {
     let words: Vec<_> = input.split_ascii_whitespace().collect();
     let matches = |expected: &[&str]| {
         words.len() == expected.len()
-            && words.iter().zip(expected).all(|(word, expected)| word.eq_ignore_ascii_case(expected))
+            && words
+                .iter()
+                .zip(expected)
+                .all(|(word, expected)| word.eq_ignore_ascii_case(expected))
     };
     let command = if matches(&["/CLEAR"]) {
         ScreenCommand::Clear
@@ -335,7 +338,10 @@ mod tests {
     fn function_keys_map_to_macros() {
         let parse = |bytes: &[u8]| {
             let mut parser = ArrowParser::default();
-            bytes.iter().filter_map(|b| parser.feed(*b)).collect::<Vec<_>>()
+            bytes
+                .iter()
+                .filter_map(|b| parser.feed(*b))
+                .collect::<Vec<_>>()
         };
         assert_eq!(parse(b"\x1bOP"), [Key::Macro(1)]);
         assert_eq!(parse(b"\x1bOS"), [Key::Macro(4)]);
@@ -364,7 +370,10 @@ mod tests {
         assert_eq!(parse_submission("/CLEAr extra"), Submission::UnknownCommand);
         assert_eq!(parse_submission("/CQ"), Submission::UnknownCommand);
         assert_eq!(parse_submission("//HELP"), Submission::Transmit("/HELP"));
-        assert_eq!(parse_submission("  //CQ TEST  "), Submission::Transmit("/CQ TEST"));
+        assert_eq!(
+            parse_submission("  //CQ TEST  "),
+            Submission::Transmit("/CQ TEST")
+        );
         assert_eq!(parse_submission("CQ /P"), Submission::Transmit("CQ /P"));
     }
 
