@@ -528,7 +528,7 @@ impl Display {
             header.write(" ", style::RESET)?;
             header.write(action, style::ACCENT)?;
         }
-        write!(output, "\x1b[{};1H", rows)?;
+        write!(output, "\x1b[{rows};1H")?;
         let prompt = if input_rows == 2 {
             "╰─❯ "
         } else {
