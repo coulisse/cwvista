@@ -336,7 +336,8 @@ Threads and channels keep capture, decoding, display and slow tasks separate:
 | `src/keyboard.rs` | Keyboard thread: tuning, TX input, macros, Esc |
 | `src/shutdown.rs` | Shared stop request used by all threads |
 | `src/decoder.rs` | Tone detection (Goertzel), thresholds, noise filter, WPM |
-| `src/terminal.rs` | Screen, RX/TX text, indicators |
+| `src/audio.rs` | `arecord` capture, detection loop, TX scheduling |
+| `src/terminal.rs` | Screen state and tests; `src/terminal/` holds drawing (`render`), TX, callsigns, corrections and levels |
 | `src/tuning.rs` | Keyboard and message history |
 | `src/transmit.rs` | Morse audio generation |
 | `src/rig.rs` | Hamlib/`rigctld` client |
@@ -352,7 +353,11 @@ Reception is paused while transmitting.
 cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo audit            # needs cargo-audit
 ```
+
+The same checks run on GitHub Actions for every push to `master`, every pull
+request and once a week (`.github/workflows/ci.yml`).
 
 Pushing a tag that starts with `v` (for example `v1.0.0`) runs the GitHub
 Actions release workflow. It runs the tests, builds a Linux x86-64 binary on
