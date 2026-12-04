@@ -1133,3 +1133,25 @@ fn debug_log_requires_ollama_and_a_writable_path() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("impossibile aprire il log Ollama"));
 }
 
+
+/// Real recording from the line-in (CW QSO, tone about 684 Hz, noisy).
+/// The transmitted text is unknown, so this only checks stable fragments of
+/// the decoder output: it guards against regressions in the detector.
+#[test]
+fn real_line_in_recording_decodes_known_fragments() {
+    let wav = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/cw_linein_20261204_d.wav"
+    ))
+    .unwrap();
+    let output = run_with_input(&["--stdin", "--frequency", "684"], &wav[44..]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for fragment in ["K6BW", "HA0LU", "RST 5NN 5NN"] {
+        assert!(text.contains(fragment), "manca {fragment:?} in {text:?}");
+    }
+}
