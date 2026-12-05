@@ -83,6 +83,9 @@ pub struct Corrector {
     model: String,
     prompt: String,
     debug_log: Option<File>,
+    /// The model reports the `thinking` capability: it must be told not to think
+    /// (set by `verify_model`).
+    thinking: bool,
 }
 
 impl Corrector {
@@ -99,6 +102,7 @@ impl Corrector {
             model,
             prompt,
             debug_log,
+            thinking: false,
         }
     }
 
@@ -165,6 +169,9 @@ impl Corrector {
                 "Ollama verification response without model details",
             ));
         }
+        self.thinking = value["capabilities"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|item| item == "thinking"));
         Ok(())
     }
 
@@ -187,8 +194,9 @@ impl Corrector {
                 "num_ctx": 2048, "num_predict": 64
             }
         });
-        let model_name = self.model.rsplit('/').next().unwrap_or(&self.model);
-        if model_name.split(':').next() == Some("qwen3") {
+        // Thinking would use up the short answer budget: switch it off where it exists.
+        // Models without the capability reject the option.
+        if self.thinking {
             body["think"] = json!(false);
         }
         self.log("Input", job.text.trim())?;

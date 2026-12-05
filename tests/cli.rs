@@ -496,7 +496,11 @@ fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
 }
 
 fn respond_model_exists(stream: &mut std::net::TcpStream) {
-    let body = r#"{"details":{}}"#;
+    respond_model_with(stream, &["completion"]);
+}
+
+fn respond_model_with(stream: &mut std::net::TcpStream, capabilities: &[&str]) {
+    let body = serde_json::json!({ "details": {}, "capabilities": capabilities }).to_string();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -519,7 +523,13 @@ fn mock_ollama(status: &str, body: &str) -> (u16, thread::JoinHandle<String>) {
         assert!(path.starts_with("POST /api/show "));
         let show: serde_json::Value = serde_json::from_str(&show_body).unwrap();
         assert!(show["model"].is_string());
-        respond_model_exists(&mut stream);
+        // Only the models named here report the thinking capability.
+        let name = show["model"].as_str().unwrap().to_lowercase();
+        if name.contains("qwen3") || name.contains("spark") {
+            respond_model_with(&mut stream, &["completion", "thinking"]);
+        } else {
+            respond_model_exists(&mut stream);
+        }
         drop(stream);
         let (mut stream, _) = listener.accept().unwrap();
         let (path, body) = read_request(&mut stream);
@@ -790,6 +800,7 @@ fn ollama_selected_qwen_models_use_zero_temperature() {
         ("qwen2.5:7b", false),
         ("qwen3:8b", true),
         ("library/qwen3:8b", true),
+        ("hf.co/XHToken/Spark-X2.5-1.7B-GGUF:Q4_K_M", true),
     ] {
         let (port, server) = mock_ollama(
             "200 OK",
