@@ -1,5 +1,6 @@
 mod audio;
 mod callsign;
+mod clipboard;
 mod config;
 mod correction;
 mod decoder;
@@ -320,9 +321,16 @@ fn run(config: Config) -> io::Result<()> {
     } else {
         None
     };
+    let mut keyboard = keyboard;
     if keyboard.is_some() {
         if let Some(display) = &display {
             lock_display(display)?.enable_input();
+        }
+    }
+    // Clicks copy words from the screen, so they are only wanted when there is one.
+    if display.is_some() {
+        if let Some(keyboard) = &mut keyboard {
+            keyboard.enable_mouse()?;
         }
     }
     // Without a screen, or without a keyboard thread to show it, print the warning.

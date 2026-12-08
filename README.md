@@ -217,6 +217,12 @@ Screen commands (press Enter; they are not transmitted):
 | `/quit` | Say 73 and exit (also `/exit`, or Ctrl-C) |
 | `/help` | Show this list |
 
+**Copying words**: click a word in the RX / TX text to copy it, then paste it
+elsewhere with Ctrl+V or the middle mouse button. In the cwvista transmit bar
+the same two paste at the cursor. This needs `wl-clipboard`
+(Wayland) or `xclip` / `xsel` (X11). While cwvista runs, hold Shift to select
+text with the mouse as usual.
+
 To send a text that starts with `/`, double the slash: `//P` sends `/P`.
 
 ### Macros (F1 to F12)

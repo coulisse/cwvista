@@ -4,7 +4,7 @@ use crate::config::{self, Config};
 use crate::output::{lock_display, DisplayHandle};
 use crate::settings::{Outcome, Settings};
 use crate::shutdown::Shutdown;
-use crate::{transmit, tuning};
+use crate::{clipboard, transmit, tuning};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -110,6 +110,8 @@ impl Keys {
                 self.show(None)
             }
             tuning::Key::Enter => self.enter(),
+            tuning::Key::Click { column, row } => self.click(column, row),
+            tuning::Key::Paste { primary } => self.paste(primary),
         }
     }
 
@@ -212,6 +214,36 @@ impl Keys {
         }
     }
 
+    /// Copies the clicked word of the RX / TX text to the clipboard.
+    fn click(&self, column: usize, row: usize) -> io::Result<()> {
+        let Some(display) = &self.display else {
+            return Ok(());
+        };
+        let Some(word) = lock_display(display)?.clicked_word(column, row) else {
+            return Ok(());
+        };
+        // The screen is not locked while the external tool runs.
+        match clipboard::copy(&word) {
+            Ok(()) => Ok(()),
+            Err(error) => self.show(Some(error.to_string())),
+        }
+    }
+
+    /// Inserts the clipboard (or primary selection) at the cursor of the TX bar.
+    fn paste(&mut self, primary: bool) -> io::Result<()> {
+        match clipboard::paste(primary) {
+            Ok(text) => {
+                let text = typeable(&text);
+                if text.is_empty() {
+                    Ok(())
+                } else {
+                    self.insert(&text)
+                }
+            }
+            Err(error) => self.show(Some(error.to_string())),
+        }
+    }
+
     /// Stops a transmission in progress; otherwise clears the TX bar.
     fn escape(&mut self) -> io::Result<()> {
         if self.context.busy.load(Ordering::SeqCst) {
@@ -304,6 +336,16 @@ impl Keys {
         };
         self.show(error)
     }
+}
+
+/// Pasted text as it could have been typed: one line of printable ASCII.
+fn typeable(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|character| matches!(character, ' '..='~'))
+        .collect()
 }
 
 /// Read keys until `done` or `stop`; restores the terminal on exit.

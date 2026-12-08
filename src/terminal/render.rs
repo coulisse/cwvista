@@ -394,6 +394,8 @@ impl Display {
             "//text       Transmit /text",
             "F1..F12      Insert a macro (see [macros] in the config)",
             "Esc          Stop the transmission, or clear the TX bar",
+            "Click        Copy a word (Shift+drag selects as usual)",
+            "Ctrl+V       Paste in the TX bar (also the middle button)",
         ]
         .iter()
         .take(height)
@@ -409,9 +411,9 @@ impl Display {
         Ok(())
     }
 
-    /// Received and transmitted text, wrapped, showing only the last rows.
-    fn render_text(&self, output: &mut impl Write, layout: &Layout) -> io::Result<()> {
-        let Layout { width, height, .. } = *layout;
+    /// Index of the first character shown when the text is wrapped to `width`
+    /// and only the last `height` rows fit.
+    fn first_visible(&self, width: usize, height: usize) -> usize {
         let mut row_starts = VecDeque::from([0]);
         let mut column = 0;
         for (index, (_, character, _)) in self.text.iter().enumerate() {
@@ -429,7 +431,76 @@ impl Display {
                 row_starts.pop_front();
             }
         }
-        let start = *row_starts.front().unwrap_or(&0);
+        *row_starts.front().unwrap_or(&0)
+    }
+
+    /// The word of the text under a 1-based screen position, on the current screen.
+    pub fn clicked_word(&self, column: usize, row: usize) -> Option<String> {
+        let (columns, rows) = terminal_size();
+        self.word_at(column, row, columns, rows)
+    }
+
+    pub(super) fn word_at(
+        &self,
+        column: usize,
+        row: usize,
+        columns: usize,
+        rows: usize,
+    ) -> Option<String> {
+        if self.settings.is_some() || self.help_visible {
+            return None;
+        }
+        let layout = self.layout(columns, rows);
+        let first_row = layout.graph_rows + layout.info_rows + layout.separator_rows + 2;
+        let target_row = row.checked_sub(first_row)?;
+        let target_column = column.checked_sub(1)?;
+        // Rows covered by the command suggestions do not show the text.
+        let covered = layout.input_rows > 0
+            && row + layout.input_rows + self.suggestions.len().min(layout.height) > rows;
+        if target_row >= layout.height || covered {
+            return None;
+        }
+        let start = self.first_visible(layout.width, layout.height);
+        let (mut line, mut used) = (0, 0);
+        let mut clicked = None;
+        for (index, (_, character, _)) in self.text.iter().enumerate().skip(start) {
+            if *character == '\n' {
+                line += 1;
+                used = 0;
+                continue;
+            }
+            if used >= layout.width {
+                line += 1;
+                used = 0;
+            }
+            let next = used + character.width().unwrap_or(0).max(1);
+            if line == target_row && (used..next).contains(&target_column) {
+                clicked = Some(index);
+                break;
+            }
+            used = next;
+        }
+        let clicked = clicked?;
+        let blank = |index: usize| self.text[index].1.is_whitespace();
+        if blank(clicked) {
+            return None;
+        }
+        // A word wrapped over two rows is still one word.
+        let mut begin = clicked;
+        while begin > 0 && !blank(begin - 1) {
+            begin -= 1;
+        }
+        let mut end = clicked + 1;
+        while end < self.text.len() && !blank(end) {
+            end += 1;
+        }
+        Some(self.text.range(begin..end).map(|entry| entry.1).collect())
+    }
+
+    /// Received and transmitted text, wrapped, showing only the last rows.
+    fn render_text(&self, output: &mut impl Write, layout: &Layout) -> io::Result<()> {
+        let Layout { width, height, .. } = *layout;
+        let start = self.first_visible(width, height);
         let mut current_code = style::RESET;
         let mut column = 0;
         for (index, (_, character, style)) in self.text.iter().skip(start).enumerate() {
