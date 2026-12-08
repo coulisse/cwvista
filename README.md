@@ -177,7 +177,8 @@ before the screen appears.
 - Raise `threshold` if noise is decoded as letters.
 - Turn on the noise filter (Ctrl+N) for noisy bands. It may still decode noise
   or miss weak signals, and it does not remove interference on the same
-  frequency.
+  frequency. With AI correction, it also removes runs of static (`E I S H T`)
+  from the text before the model sees it.
 - 8000 Hz is the recommended sample rate for CW.
 
 ## Callsign recognition

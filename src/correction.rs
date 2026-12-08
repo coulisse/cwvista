@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +88,8 @@ pub struct Corrector {
     /// The model reports the `thinking` capability: it must be told not to think
     /// (set by `verify_model`).
     thinking: bool,
+    /// The NR switch (Ctrl+N): while on, static is removed before asking the model.
+    pub noise_filter: Arc<AtomicBool>,
 }
 
 impl Corrector {
@@ -103,6 +107,7 @@ impl Corrector {
             prompt,
             debug_log,
             thinking: false,
+            noise_filter: Arc::default(),
         }
     }
 
@@ -183,10 +188,15 @@ impl Corrector {
         if job.text.trim().is_empty() || job.bypass || job.is_noise_only() {
             return Ok(job.original_reply(None));
         }
+        let input = if self.noise_filter.load(Ordering::Relaxed) {
+            remove_noise(job.text.trim())
+        } else {
+            job.text.trim().to_owned()
+        };
         let mut body = json!({
             "model": self.model,
             "system": self.prompt,
-            "prompt": job.text.trim(),
+            "prompt": input,
             "stream": false,
             "keep_alive": "10m",
             "options": {
@@ -199,7 +209,7 @@ impl Corrector {
         if self.thinking {
             body["think"] = json!(false);
         }
-        self.log("Input", job.text.trim())?;
+        self.log("Input", &input)?;
         let response = match self
             .agent
             .post(&format!("{}/api/generate", self.url))
@@ -272,6 +282,51 @@ impl Corrector {
     }
 }
 
+/// Words made only of the letters that static produces.
+const STATIC_LIKE_WORDS: [&str; 15] = [
+    "ES", "IS", "HI", "HE", "IT", "TEST", "THE", "THIS", "HIS", "SEE", "SHE", "SET", "SIT", "SITE",
+    "TIE",
+];
+
+fn is_static(token: &str) -> bool {
+    let token = token.to_ascii_uppercase();
+    token
+        .chars()
+        .all(|c| matches!(c, 'E' | 'I' | 'S' | 'H' | 'T'))
+        && !STATIC_LIKE_WORDS.contains(&token.as_str())
+}
+
+/// Drop runs of static (two letters or more). A lone letter stays, and so does the
+/// "E E" farewell after TU or 73. Text that is mostly static is returned unchanged:
+/// there is no telling what in it is real.
+fn remove_noise(text: &str) -> String {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.iter().filter(|token| is_static(token)).count() * 2 > tokens.len() {
+        return text.to_owned();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut rest = tokens.as_slice();
+    while let Some(first) = rest.first() {
+        let length = rest.iter().take_while(|token| is_static(token)).count();
+        if length == 0 {
+            kept.push(first);
+            rest = &rest[1..];
+            continue;
+        }
+        let (run, tail) = rest.split_at(length);
+        let letters = run.concat();
+        let farewell = letters.eq_ignore_ascii_case("EE")
+            && kept
+                .last()
+                .is_some_and(|previous| previous.eq_ignore_ascii_case("TU") || *previous == "73");
+        if letters.len() < 2 || farewell {
+            kept.extend_from_slice(run);
+        }
+        rest = tail;
+    }
+    kept.join(" ")
+}
+
 fn repeated_output_loop(text: &str) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() >= 3 {
@@ -328,11 +383,13 @@ fn corrected_prefix(original: &str, corrected: &str, commit_chars: usize) -> io:
         .copied()
         .filter(|&j| !ends_at_space || after[j - 1].is_whitespace())
         .collect::<Vec<_>>();
-    let pool = if aligned.is_empty() {
+    let mut pool = if aligned.is_empty() {
         candidates
     } else {
         aligned
     };
+    // Nothing at all: the committed part was only noise, now removed.
+    pool.push(0);
     let boundary = pool
         .into_iter()
         .min_by_key(|&j| {
@@ -392,6 +449,29 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("writing Ollama log"));
+    }
+
+    #[test]
+    fn removes_static_but_keeps_words_and_farewell() {
+        for (input, expected) in [
+            ("EEEE CQ DE EA4ABC EA4ABC K I E", "CQ DE EA4ABC EA4ABC K"),
+            ("CQ TEST DL1ABC DL1ABC EE", "CQ TEST DL1ABC DL1ABC"),
+            ("IIII RST 579 EE TU", "RST 579 TU"),
+            ("73 ES GL TU E E", "73 ES GL TU E E"),
+            ("R FB 73 EE", "R FB 73 EE"),
+            ("DE PA3GQR E K", "DE PA3GQR E K"),
+            ("T N X F B", "T N X F B"),
+            ("I H E ASEB EI E HE S T EE", "I H E ASEB EI E HE S T EE"),
+        ] {
+            assert_eq!(remove_noise(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn removed_noise_does_not_duplicate_text_across_the_commit_limit() {
+        let original = "EEEE EEE CQ DE W1AW";
+        assert_eq!(corrected_prefix(original, "CQ DE W1AW", 9).unwrap(), "");
+        assert_eq!(corrected_prefix(original, "CQ DE W1AW", 12).unwrap(), "CQ ");
     }
 
     #[test]

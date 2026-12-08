@@ -374,6 +374,10 @@ fn run(config: Config) -> io::Result<()> {
         thread::spawn(move || keyboard::run(keyboard, context))
     });
 
+    let corrector = corrector.map(|mut corrector| {
+        corrector.noise_filter = Arc::clone(&noise_filter);
+        corrector
+    });
     let output = thread::spawn(move || {
         run_output(
             decoded_rx,
