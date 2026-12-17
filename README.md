@@ -8,6 +8,11 @@
 and shows it as text, live**. It can also send Morse, either as an audio tone or
 through a radio. It is written in Rust and derived from cWizard.
 
+![cwvista decoding a CW QSO, highlighting the callsign and applying AI corrections](media/demo.gif)
+
+*Demo on synthetic audio with deliberate keying errors, corrected by
+`qwen2.5:7b` running locally.*
+
 ## At a glance
 
 - **Decode CW** from your sound card (or from raw audio on stdin), with a level
@@ -25,12 +30,34 @@ prints a warning and keeps working without it.
 
 ## Install
 
-You need Linux, a terminal with colors, and Rust (Cargo).
+You need Linux, a terminal with colors and ALSA tools:
 
 ```console
 sudo apt install alsa-utils      # arecord / aplay (Debian/Ubuntu)
-cargo build --release
 ```
+
+### Prebuilt binary (x86_64)
+
+```console
+curl -LO https://github.com/coulisse/cwvista/releases/latest/download/cwvista-linux-x86_64.tar.gz
+tar -xzf cwvista-linux-x86_64.tar.gz
+cd cwvista-linux-x86_64
+./cwvista
+```
+
+### From source (any architecture, including Raspberry Pi)
+
+With Rust (Cargo) installed:
+
+```console
+git clone https://github.com/coulisse/cwvista.git
+cd cwvista
+cargo build --release
+./target/release/cwvista
+```
+
+AI correction reads `ollama-prompt.md` from the current directory (or from the
+`ollama-prompt` setting), so start cwvista from one of the folders above.
 
 Optional extras:
 
@@ -177,7 +204,8 @@ before the screen appears.
 - Raise `threshold` if noise is decoded as letters.
 - Turn on the noise filter (Ctrl+N) for noisy bands. It may still decode noise
   or miss weak signals, and it does not remove interference on the same
-  frequency.
+  frequency. With AI correction, it also removes runs of static (`E I S H T`)
+  from the text before the model sees it.
 - 8000 Hz is the recommended sample rate for CW.
 
 ## Callsign recognition
@@ -215,6 +243,12 @@ Screen commands (press Enter; they are not transmitted):
 | `/settings` | Edit the configuration file |
 | `/quit` | Say 73 and exit (also `/exit`, or Ctrl-C) |
 | `/help` | Show this list |
+
+**Copying words**: click a word in the RX / TX text to copy it, then paste it
+elsewhere with Ctrl+V or the middle mouse button. In the cwvista transmit bar
+the same two paste at the cursor. This needs `wl-clipboard`
+(Wayland) or `xclip` / `xsel` (X11). While cwvista runs, hold Shift to select
+text with the mouse as usual.
 
 To send a text that starts with `/`, double the slash: `//P` sends `/P`.
 

@@ -1238,6 +1238,29 @@ mod tests {
     }
 
     #[test]
+    fn clicking_finds_the_whole_word_even_when_wrapped() {
+        let mut display = Display::new(false, 600.0);
+        display.text.extend(
+            "CQ IZ1ABC K"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i as u64, c, TextStyle::Normal)),
+        );
+        // 7 columns wrap at 6: "CQ IZ1" / "ABC K"; rows 1 to 3 are the header.
+        let first = (1..=5)
+            .find(|&row| display.word_at(1, row, 7, 5).is_some())
+            .unwrap();
+        let word = |column, row| display.word_at(column, row, 7, 5);
+        assert_eq!(word(2, first).as_deref(), Some("CQ"));
+        assert_eq!(word(3, first), None);
+        assert_eq!(word(4, first).as_deref(), Some("IZ1ABC"));
+        assert_eq!(word(2, first + 1).as_deref(), Some("IZ1ABC"));
+        assert_eq!(word(5, first + 1).as_deref(), Some("K"));
+        assert_eq!(word(6, first + 1), None);
+        assert_eq!(word(1, first - 1), None);
+    }
+
+    #[test]
     fn redraw_keeps_status_separate_and_wraps_continuous_text() {
         let mut display = Display::new(false, 600.0);
         display.text.extend(

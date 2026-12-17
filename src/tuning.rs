@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -34,6 +34,9 @@ impl Drop for SignalGuard {
 struct ArrowParser {
     state: u8,
     number: u32,
+    /// Button, column and row of an SGR mouse report, and the field being read.
+    mouse: [u32; 3],
+    mouse_field: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +56,15 @@ pub enum Key {
     Enter,
     /// Completes a command suggestion.
     Tab,
+    /// Left mouse button pressed, at a 1-based screen position.
+    Click {
+        column: usize,
+        row: usize,
+    },
+    /// Ctrl+V pastes the clipboard, the middle button the primary selection.
+    Paste {
+        primary: bool,
+    },
     InvalidInput,
 }
 
@@ -145,6 +157,31 @@ impl ArrowParser {
             (_, 0x1b) => self.state = 1,
             (1, b'[') => self.state = 2,
             (1, b'O') => self.state = 6,
+            (2, b'<') => {
+                self.state = 8;
+                self.mouse = [0; 3];
+                self.mouse_field = 0;
+            }
+            (8, digit @ b'0'..=b'9') => {
+                let value = &mut self.mouse[self.mouse_field];
+                *value = (*value * 10 + u32::from(digit - b'0')).min(9999);
+            }
+            (8, b';') if self.mouse_field < 2 => self.mouse_field += 1,
+            // `M` is a press and `m` a release; button 0 is the left one, 1 the middle.
+            (8, end @ (b'M' | b'm')) => {
+                self.state = 0;
+                let [button, column, row] = self.mouse;
+                if end == b'M' && button == 1 && self.mouse_field == 2 {
+                    return Some(Key::Paste { primary: true });
+                }
+                if end == b'M' && button == 0 && self.mouse_field == 2 {
+                    return Some(Key::Click {
+                        column: column as usize,
+                        row: row as usize,
+                    });
+                }
+            }
+            (8, 0x40..=0x7e) => self.state = 0,
             (2, b'5') => self.state = 3,
             (2, b'6') => self.state = 4,
             (2 | 6, key @ (b'A' | b'B' | b'C' | b'D')) => {
@@ -187,6 +224,7 @@ impl ArrowParser {
             (2..=5, 0x40..=0x7e) => self.state = 0,
             (2..=5, 0x20..=0x3f) => self.state = 5,
             (0, 0x0e) => return Some(Key::ToggleNoise),
+            (0, 0x16) => return Some(Key::Paste { primary: false }),
             (0, b'\r' | b'\n') => return Some(Key::Enter),
             (0, b'\t') => return Some(Key::Tab),
             (0, 0x08 | 0x7f) => return Some(Key::Backspace),
@@ -263,8 +301,13 @@ pub struct Keyboard {
     tty: File,
     original: libc::termios,
     restored: bool,
+    mouse: bool,
     parser: ArrowParser,
 }
+
+/// Report button presses (1000) with SGR coordinates (1006), and stop doing so.
+const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1000l";
 
 impl Keyboard {
     pub fn open() -> io::Result<Option<Self>> {
@@ -285,7 +328,8 @@ impl Keyboard {
         let original = unsafe { original.assume_init() };
         let mut settings = original;
         settings.c_iflag &= !(libc::IXON | libc::IXOFF);
-        settings.c_lflag &= !(libc::ICANON | libc::ECHO);
+        // IEXTEN off lets Ctrl+V reach the program.
+        settings.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
         settings.c_cc[libc::VMIN] = 0;
         settings.c_cc[libc::VTIME] = 0;
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) } != 0 {
@@ -295,8 +339,15 @@ impl Keyboard {
             tty,
             original,
             restored: false,
+            mouse: false,
             parser: ArrowParser::default(),
         }))
+    }
+
+    /// Asks the terminal to send mouse clicks along with the keys.
+    pub fn enable_mouse(&mut self) -> io::Result<()> {
+        self.mouse = true;
+        self.tty.write_all(MOUSE_ON)
     }
 
     pub fn read_keys(&mut self) -> io::Result<Vec<Key>> {
@@ -339,6 +390,9 @@ impl Keyboard {
 
     pub fn restore(&mut self) -> io::Result<()> {
         if !self.restored {
+            if self.mouse {
+                self.tty.write_all(MOUSE_OFF)?;
+            }
             if unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.original) } != 0
             {
                 return Err(io::Error::last_os_error());
@@ -353,6 +407,9 @@ impl Drop for Keyboard {
     fn drop(&mut self) {
         if !self.restored {
             // Best effort if unwinding prevents the normal, checked restoration.
+            if self.mouse {
+                let _ = self.tty.write_all(MOUSE_OFF);
+            }
             unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.original) };
         }
     }
@@ -361,6 +418,24 @@ impl Drop for Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_buttons_and_ctrl_v_become_clicks_and_pastes() {
+        let mut parser = ArrowParser::default();
+        let keys: Vec<_> = b"\x1b[<0;12;7M\x1b[<0;12;7m\x1b[<2;1;1M\x1b[<64;1;1Ma\x16\x1b[<1;1;1M"
+            .iter()
+            .filter_map(|&byte| parser.feed(byte))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                Key::Click { column: 12, row: 7 },
+                Key::Character('a'),
+                Key::Paste { primary: false },
+                Key::Paste { primary: true },
+            ]
+        );
+    }
 
     #[test]
     fn lone_escape_leaves_parser_waiting_and_sequences_do_not() {
