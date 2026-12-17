@@ -8,6 +8,11 @@
 and shows it as text, live**. It can also send Morse, either as an audio tone or
 through a radio. It is written in Rust and derived from cWizard.
 
+![cwvista decoding a CW QSO, highlighting the callsign and applying AI corrections](media/demo.gif)
+
+*Demo on synthetic audio with deliberate keying errors, corrected by
+`qwen2.5:7b` running locally.*
+
 ## At a glance
 
 - **Decode CW** from your sound card (or from raw audio on stdin), with a level
@@ -25,12 +30,34 @@ prints a warning and keeps working without it.
 
 ## Install
 
-You need Linux, a terminal with colors, and Rust (Cargo).
+You need Linux, a terminal with colors and ALSA tools:
 
 ```console
 sudo apt install alsa-utils      # arecord / aplay (Debian/Ubuntu)
-cargo build --release
 ```
+
+### Prebuilt binary (x86_64)
+
+```console
+curl -LO https://github.com/coulisse/cwvista/releases/latest/download/cwvista-linux-x86_64.tar.gz
+tar -xzf cwvista-linux-x86_64.tar.gz
+cd cwvista-linux-x86_64
+./cwvista
+```
+
+### From source (any architecture, including Raspberry Pi)
+
+With Rust (Cargo) installed:
+
+```console
+git clone https://github.com/coulisse/cwvista.git
+cd cwvista
+cargo build --release
+./target/release/cwvista
+```
+
+AI correction reads `ollama-prompt.md` from the current directory (or from the
+`ollama-prompt` setting), so start cwvista from one of the folders above.
 
 Optional extras:
 
